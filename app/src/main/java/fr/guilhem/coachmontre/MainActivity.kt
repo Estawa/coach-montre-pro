@@ -55,8 +55,9 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     companion object {
-        const val VERSION = "1.4"
+        const val VERSION = "1.5"
         val HISTORIQUE_VERSIONS = listOf(
+            "1.5 — 15/12/2026 : import groupé de fichiers GPX (ou d'une archive .zip, par ex. l'export Strava) rattachés automatiquement à la bonne sortie par date et heure, avec avancement et bilan ; « Autoriser l'accès au parcours » relit le tracé et explique s'il est absent.",
             "1.4 — 15/12/2026 : carte de mes sorties (tous les parcours, touche un parcours pour ses infos, plein écran) ; carte du parcours dans chaque sortie avec départ/arrivée et dénivelé ; import GPX ; lecture des parcours GPS via Health Connect.",
             "1.3 — 15/12/2026 : recherche automatique de mise à jour à chaque ouverture (3 essais, passée sans connexion), téléchargement avec avancement et installation ; bouton « Rechercher une mise à jour » dans Réglages.",
             "1.2 — 15/12/2026 : suivi du poids (saisie avec date, évolution 7 j / 30 j, IMC, objectif, courbe, historique) ; lecture du poids des balances via Health Connect ; taille et objectif dans Réglages.",
@@ -76,13 +77,27 @@ class MainActivity : ComponentActivity() {
 
     private val demandeParcours = registerForActivityResult(ExerciseRouteRequestContract()) { route ->
         val id = idParcoursDemande
-        if (id != null && route != null) {
-            val t = Traces.depuisRoute(route)
-            if (t != null) { traces.ecrire(id, t); Toast.makeText(this, "Parcours récupéré", Toast.LENGTH_SHORT).show() }
-            else Toast.makeText(this, "Parcours vide", Toast.LENGTH_SHORT).show()
-        }
         idParcoursDemande = null
-        dessiner()
+        if (id == null) return@registerForActivityResult
+        lifecycleScope.launch {
+            // Selon les versions, Health Connect renvoie le parcours ou seulement l'accord : on relit dans les deux cas
+            var t = route?.let { Traces.depuisRoute(it) }
+            if (t == null) t = withContext(Dispatchers.IO) { sante.parcours(id).first }
+            if (t != null) {
+                traces.ecrire(id, t)
+                Toast.makeText(this@MainActivity, "Parcours récupéré", Toast.LENGTH_SHORT).show()
+            } else {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Parcours indisponible")
+                    .setMessage("Health Connect n'a pas fourni de tracé pour cette sortie : Zepp ne l'a sans doute pas envoyé. Importe son fichier GPX (une sortie ou plusieurs d'un coup depuis l'onglet Course).")
+                    .setPositiveButton("OK", null).show()
+            }
+            dessiner()
+        }
+    }
+
+    private val choixGpxGroupe = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) importerGroupe(uris)
     }
 
     private val choixGpx = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -1109,6 +1124,90 @@ class MainActivity : ComponentActivity() {
         return c
     }
 
+    /** Import de plusieurs GPX (ou d'une archive .zip) : chaque fichier est rattaché à la sortie de même date et heure. */
+    private fun importerGroupe(uris: List<Uri>) {
+        val d = donnees
+        if (d == null) { Toast.makeText(this, "Lis d'abord tes données (⟳)", Toast.LENGTH_SHORT).show(); return }
+        val vue = LinearLayout(this)
+        vue.orientation = LinearLayout.VERTICAL
+        vue.setPadding(dp(22), dp(16), dp(22), dp(8))
+        val msg = texte(this, "Préparation…", 14f, 0xFF333333.toInt())
+        val barre = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        barre.max = uris.size
+        vue.addView(msg); vue.addView(barre)
+        val dialogue = AlertDialog.Builder(this).setTitle("Import des parcours GPX").setView(vue).setCancelable(false).show()
+        lifecycleScope.launch {
+            val bilan = withContext(Dispatchers.IO) {
+                val res = ArrayList<String>()
+                var importes = 0; var deja = 0; var orphelins = 0; var illisibles = 0
+                fun traiter(nom: String, flux: java.io.InputStream, rang: String) {
+                    runOnUiThread { msg.text = "$rang : lecture de $nom…" }
+                    val (t, t0) = try { Traces.lireGpx(flux) } catch (e: Exception) { null to null }
+                    if (t == null) { illisibles++; res.add("✗ $nom : aucun point GPS"); return }
+                    val s = t0?.let { h ->
+                        d.seances.filter { h in (it.debut - 15 * 60000)..(it.fin + 15 * 60000) }.minByOrNull { kotlin.math.abs(it.debut - h) }
+                            ?: d.seances.filter { kotlin.math.abs(it.debut - h) < 2 * 3600000L }.minByOrNull { kotlin.math.abs(it.debut - h) }
+                    }
+                    when {
+                        s == null -> { orphelins++; res.add("? $nom : aucune sortie à cette date" + (t0?.let { " (" + Format.jourHeure(it) + ")" } ?: " (fichier sans heure)")) }
+                        traces.existe(s.id) -> { deja++; res.add("= " + Format.jour(s.debut) + " : parcours déjà présent") }
+                        else -> {
+                            traces.ecrire(s.id, t); importes++
+                            runOnUiThread { msg.text = "$rang : sortie du " + Format.jour(s.debut).lowercase() + " trouvée ✓" }
+                            res.add("✓ " + Format.jour(s.debut) + " : " + s.nom)
+                        }
+                    }
+                }
+                uris.forEachIndexed { i, uri ->
+                    val rang = "Fichier ${i + 1} sur ${uris.size}"
+                    val nom = nomFichier(uri)
+                    try {
+                        contentResolver.openInputStream(uri)?.use { brut ->
+                            when {
+                                nom.lowercase().endsWith(".zip") -> {
+                                    val z = java.util.zip.ZipInputStream(brut)
+                                    var e = z.nextEntry
+                                    var n = 0
+                                    while (e != null) {
+                                        val en = e.name.lowercase()
+                                        if (!e.isDirectory && (en.endsWith(".gpx") || en.endsWith(".gpx.gz"))) {
+                                            n++
+                                            val contenuEntree = z.readBytes()
+                                            val f = if (en.endsWith(".gz")) java.util.zip.GZIPInputStream(contenuEntree.inputStream()) else contenuEntree.inputStream()
+                                            traiter(e.name.substringAfterLast('/'), f, "$rang (archive, GPX n° $n)")
+                                        }
+                                        e = z.nextEntry
+                                    }
+                                    if (n == 0) res.add("✗ $nom : aucun fichier GPX dans l'archive")
+                                }
+                                nom.lowercase().endsWith(".gz") -> traiter(nom, java.util.zip.GZIPInputStream(brut), rang)
+                                else -> traiter(nom, brut, rang)
+                            }
+                        }
+                    } catch (ex: Exception) { illisibles++; res.add("✗ $nom : fichier illisible") }
+                    runOnUiThread { barre.progress = i + 1 }
+                }
+                "Importés : $importes · déjà présents : $deja · sans sortie : $orphelins · illisibles : $illisibles\n\n" + res.joinToString("\n")
+            }
+            dialogue.dismiss()
+            AlertDialog.Builder(this@MainActivity).setTitle("Import terminé").setMessage(bilan).setPositiveButton("OK", null).show()
+            dessiner()
+        }
+    }
+
+    private fun nomFichier(uri: Uri): String {
+        try {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) return c.getString(0) ?: "fichier"
+            }
+        } catch (e: Exception) { }
+        return uri.lastPathSegment ?: "fichier"
+    }
+
+    private fun boutonImportGroupe(): View = boutonSecondaire(this, "Importer plusieurs GPX (ou une archive .zip)") {
+        choixGpxGroupe.launch(arrayOf("*/*"))
+    }
+
     /** Toutes les sorties sur une même carte ; toucher un parcours affiche ses infos. */
     private fun carteToutesSorties(courses: List<Seance>, plein: Boolean): View {
         val avec = courses.mapNotNull { s -> traces.lire(s.id)?.let { s to it } }
@@ -1116,6 +1215,7 @@ class MainActivity : ComponentActivity() {
         if (avec.isEmpty()) {
             c.addView(texte(this, "Aucun parcours GPS pour l'instant. Autorise la lecture des parcours, puis touche ⟳ après ta prochaine sortie synchronisée dans Zepp. Tu peux aussi importer un GPX depuis le détail d'une sortie.", 13f, Couleurs.SOUS))
             c.addView(bouton(this, "Autoriser la lecture des parcours") { demandeAutorisations.launch(setOf(sante.permissionParcours)) })
+            c.addView(boutonImportGroupe())
             return c
         }
         val m = Carte.creer(this, dansDefilement = !plein)
@@ -1165,6 +1265,10 @@ class MainActivity : ComponentActivity() {
         c.addView(boutonSecondaire(this, "Ouvrir la carte en plein écran") {
             ouvrir("Carte de mes sorties") { carteToutesSorties(courses, plein = true) }
         })
+        if (avec.size < courses.size) {
+            c.addView(texte(this, "${courses.size - avec.size} sortie(s) sans parcours : importe leurs fichiers GPX d'un coup, l'appli les rattache par date et heure.", 12f, Couleurs.SOUS))
+            c.addView(boutonImportGroupe())
+        }
         return c
     }
 

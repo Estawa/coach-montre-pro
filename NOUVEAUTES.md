@@ -1,1 +1,1 @@
-Carte de mes sorties : tous tes parcours sur une carte (touche un parcours pour ses infos, plein écran). Carte du parcours dans chaque sortie avec départ, arrivée et dénivelé. Import d'un fichier GPX si Zepp n'envoie pas le parcours.
+Import groupé de fichiers GPX (ou d'une archive .zip comme l'export Strava) : chaque parcours est rattaché automatiquement à la bonne sortie par date et heure. « Autoriser l'accès au parcours » relit le tracé et explique s'il est absent.

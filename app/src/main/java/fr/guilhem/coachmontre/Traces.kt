@@ -86,7 +86,20 @@ object Traces {
         reduire(r.route.sortedBy { it.time }.map { Triple(it.latitude, it.longitude, it.altitude?.inMeters) })
 
     /** Lit un fichier GPX (export Zepp, Strava…). */
-    fun depuisGpx(entree: InputStream): Trace? {
+    fun depuisGpx(entree: InputStream): Trace? = lireGpx(entree).first
+
+    private fun heure(s: String): Long? = try {
+        java.time.Instant.parse(s).toEpochMilli()
+    } catch (e: Exception) {
+        try { java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli() } catch (e2: Exception) {
+            try { java.time.LocalDateTime.parse(s).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli() } catch (e3: Exception) { null }
+        }
+    }
+
+    /** Lit un GPX : la trace + l'heure du premier point (pour retrouver la sortie correspondante). */
+    fun lireGpx(entree: InputStream): Pair<Trace?, Long?> {
+        var debut: Long? = null
+        var dansTime = false
         val pts = ArrayList<Triple<Double, Double, Double?>>()
         val p = Xml.newPullParser()
         p.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
@@ -102,11 +115,16 @@ object Traces {
                         lon = p.getAttributeValue(null, "lon")?.toDoubleOrNull() ?: 0.0
                         ele = null; dansPoint = true
                     } else if (n == "ele" && dansPoint) dansEle = true
+                    else if (n == "time" && dansPoint && debut == null) dansTime = true
                 }
-                XmlPullParser.TEXT -> if (dansEle) ele = p.text.trim().toDoubleOrNull()
+                XmlPullParser.TEXT -> {
+                    if (dansEle) ele = p.text.trim().toDoubleOrNull()
+                    if (dansTime) { debut = heure(p.text.trim()); dansTime = false }
+                }
                 XmlPullParser.END_TAG -> {
                     val n = p.name.substringAfter(':')
                     if (n == "ele") dansEle = false
+                    if (n == "time") dansTime = false
                     if ((n == "trkpt" || n == "rtept") && dansPoint) {
                         if (lat != 0.0 || lon != 0.0) pts.add(Triple(lat, lon, ele))
                         dansPoint = false
@@ -115,7 +133,7 @@ object Traces {
             }
             ev = p.next()
         }
-        return reduire(pts)
+        return reduire(pts) to debut
     }
 }
 
