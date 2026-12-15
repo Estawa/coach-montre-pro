@@ -11,8 +11,9 @@ android {
         applicationId 'fr.guilhem.coachmontre'
         minSdk 26
         targetSdk 35
-        versionCode 3
-        versionName '1.2'
+        // Numéro de build GitHub (sert à la mise à jour automatique)
+        versionCode((project.findProperty('numeroBuild') ?: '3').toString().toInteger())
+        versionName '1.3.' + (project.findProperty('numeroBuild') ?: '0')
     }
 
     signingConfigs {

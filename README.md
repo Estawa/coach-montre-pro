@@ -9,6 +9,8 @@ Appli Android de suivi d'entraînement perso à partir de la montre **Amazfit Ac
 - **Détail d'une séance** : courbe cardio colorée par zone, temps par zone, dérive cardiaque, notes.
 - **Réglages** : profil, zones (Karvonen ou % FC max), période, Health Connect, diagnostic, notice.
 
+Mise à jour automatique : à chaque ouverture, l'appli cherche une nouvelle version dans les Releases (3 essais, passée sans connexion) et propose de l'installer.
+
 Chaque lecture affiche son avancement (« Séance 7 sur 23 : analyse du cardio… »).
 
 ## Installation
@@ -16,4 +18,4 @@ Chaque lecture affiche son avancement (« Séance 7 sur 23 : analyse du cardio�
 
 Prérequis : dans Zepp → Profil → Associer des comptes tiers → Health Connect → tout autoriser.
 
-Version 1.2 — 15/12/2026. Appli montre (Zepp OS) prévue ensuite.
+Version 1.3 — 15/12/2026. Appli montre (Zepp OS) prévue ensuite.

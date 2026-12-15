@@ -5,7 +5,9 @@ import android.app.DatePickerDialog
 import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -29,6 +31,7 @@ import androidx.health.connect.client.records.HeartRateRecord
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -45,8 +48,9 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     companion object {
-        const val VERSION = "1.2"
+        const val VERSION = "1.3"
         val HISTORIQUE_VERSIONS = listOf(
+            "1.3 — 15/12/2026 : recherche automatique de mise à jour à chaque ouverture (3 essais, passée sans connexion), téléchargement avec avancement et installation ; bouton « Rechercher une mise à jour » dans Réglages.",
             "1.2 — 15/12/2026 : suivi du poids (saisie avec date, évolution 7 j / 30 j, IMC, objectif, courbe, historique) ; lecture du poids des balances via Health Connect ; taille et objectif dans Réglages.",
             "1.1 — 15/12/2026 : les onglets du bas et l'en-tête ne passent plus sous les touches de navigation ni sous la barre d'état ; le ratio de charge attend 3 semaines d'historique avant de juger.",
             "1.0 — 15/12/2026 : première version. Lecture Health Connect, Accueil (forme du jour, charge), Course, Muscu, Récup, Réglages, Diagnostic, notice."
@@ -61,6 +65,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var contenu: FrameLayout
     private lateinit var titre: TextView
     private lateinit var barreOnglets: LinearLayout
+    private lateinit var bandeau: TextView
+    private var apkEnAttente: File? = null
+    private var rechercheMajEnCours = false
     private val onglets = listOf("Accueil", "Course", "Muscu", "Récup", "Réglages")
     private var onglet = 0
     private val pile = ArrayList<Pair<String, () -> View>>()
@@ -109,6 +116,16 @@ class MainActivity : ComponentActivity() {
         entete.addView(actualiser)
         racine.addView(entete)
 
+        // Bandeau de mise à jour (affiché seulement pendant la recherche ou s'il y a un message)
+        bandeau = texte(this, "", 13f, Couleurs.TEXTE)
+        bandeau.background = fond(Couleurs.CARTE2, dpf(10f))
+        bandeau.setPadding(dp(12), dp(8), dp(12), dp(8))
+        val lpB = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lpB.leftMargin = dp(14); lpB.rightMargin = dp(14); lpB.bottomMargin = dp(6)
+        bandeau.layoutParams = lpB
+        bandeau.visibility = View.GONE
+        racine.addView(bandeau)
+
         contenu = FrameLayout(this)
         contenu.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         racine.addView(contenu)
@@ -143,6 +160,149 @@ class MainActivity : ComponentActivity() {
 
         dessiner()
         verifierEtCharger(forcer = false)
+        rechercherMiseAJour(manuelle = false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Retour des réglages « installer des applis inconnues » : on relance l'installation
+        val f = apkEnAttente
+        if (f != null && peutInstaller()) { apkEnAttente = null; installer(f) }
+    }
+
+    // ---------------------------------------------------------------- Mise à jour automatique
+
+    private fun afficherBandeau(m: String?) {
+        if (m == null) bandeau.visibility = View.GONE
+        else { bandeau.text = m; bandeau.visibility = View.VISIBLE }
+    }
+
+    private fun versionInstallee(): Long = try {
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+    } catch (e: Exception) { 0L }
+
+    /** Cherche une nouvelle version (3 essais). Sans connexion, la mise à jour est passée. */
+    fun rechercherMiseAJour(manuelle: Boolean) {
+        if (rechercheMajEnCours) return
+        rechercheMajEnCours = true
+        lifecycleScope.launch {
+            var info: MiseAJour.Info? = null
+            var reussi = false
+            val essais = 3
+            for (i in 1..essais) {
+                afficherBandeau("🔄 Recherche de mise à jour… (essai $i sur $essais)")
+                try {
+                    info = withContext(Dispatchers.IO) { MiseAJour.chercher() }
+                    reussi = true
+                    break
+                } catch (e: Exception) {
+                    if (i < essais) {
+                        for (s in (2 * i) downTo 1) {
+                            afficherBandeau("📶 Pas de connexion (essai $i sur $essais) — nouvel essai dans $s s…")
+                            delay(1000)
+                        }
+                    }
+                }
+            }
+            rechercheMajEnCours = false
+            val inf = info
+            when {
+                !reussi -> {
+                    afficherBandeau("📶 Pas de connexion après $essais essais : mise à jour passée.")
+                    delay(3000); afficherBandeau(null)
+                }
+                inf != null && inf.numero > versionInstallee() -> {
+                    afficherBandeau(null)
+                    proposerMiseAJour(inf)
+                }
+                else -> {
+                    if (manuelle) {
+                        afficherBandeau("✓ Coach Montre Pro est à jour (version ${MainActivity.VERSION}).")
+                        delay(3000)
+                    }
+                    afficherBandeau(null)
+                }
+            }
+        }
+    }
+
+    private fun proposerMiseAJour(info: MiseAJour.Info) {
+        val notes = info.notes.trim()
+        AlertDialog.Builder(this)
+            .setTitle("Nouvelle version disponible")
+            .setMessage("Coach Montre Pro ${info.nom}" + (if (info.taille > 0) " (" + MiseAJour.mo(info.taille) + ")" else "") +
+                    (if (notes.isNotEmpty()) "\n\n$notes" else "") + "\n\nTes notes et tes pesées sont conservées.")
+            .setPositiveButton("Mettre à jour") { _, _ -> telechargerMiseAJour(info) }
+            .setNegativeButton("Plus tard", null)
+            .show()
+    }
+
+    private fun telechargerMiseAJour(info: MiseAJour.Info) {
+        val vue = LinearLayout(this)
+        vue.orientation = LinearLayout.VERTICAL
+        vue.setPadding(dp(22), dp(16), dp(22), dp(8))
+        val msg = texte(this, "Connexion…", 14f, 0xFF333333.toInt())
+        val barre = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        barre.isIndeterminate = true
+        vue.addView(msg); vue.addView(barre)
+        val dialogue = AlertDialog.Builder(this).setTitle("Téléchargement de la mise à jour").setView(vue).setCancelable(false).show()
+        val dest = File(cacheDir, "coach-montre-pro-maj.apk")
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    MiseAJour.telecharger(info, dest) { recu, total ->
+                        runOnUiThread {
+                            if (total > 0) {
+                                barre.isIndeterminate = false
+                                barre.max = 1000
+                                barre.progress = (recu * 1000 / total).toInt()
+                                msg.text = "Téléchargement : ${MiseAJour.mo(recu)} sur ${MiseAJour.mo(total)} (${recu * 100 / total} %)"
+                            } else msg.text = "Téléchargement : ${MiseAJour.mo(recu)}…"
+                        }
+                    }
+                }
+                dialogue.dismiss()
+                if (peutInstaller()) installer(dest) else demanderAutorisationInstallation(dest)
+            } catch (e: Exception) {
+                dialogue.dismiss()
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Téléchargement interrompu")
+                    .setMessage("La connexion a été perdue. La mise à jour sera reproposée à la prochaine ouverture.")
+                    .setPositiveButton("OK", null).show()
+            }
+        }
+    }
+
+    private fun peutInstaller(): Boolean = packageManager.canRequestPackageInstalls()
+
+    private fun demanderAutorisationInstallation(f: File) {
+        apkEnAttente = f
+        AlertDialog.Builder(this)
+            .setTitle("Une autorisation à donner (une seule fois)")
+            .setMessage("Pour installer la mise à jour, Android demande d'autoriser Coach Montre Pro à installer des applis. Active l'option sur l'écran suivant, puis reviens : l'installation se lancera.")
+            .setPositiveButton("Ouvrir le réglage") { _, _ ->
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                } catch (e: Exception) {
+                    apkEnAttente = null
+                    Toast.makeText(this, "Réglage introuvable", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Plus tard") { _, _ -> apkEnAttente = null }
+            .show()
+    }
+
+    private fun installer(f: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "fr.guilhem.coachmontre.fichiers", f)
+            val it = Intent(Intent.ACTION_VIEW)
+            it.setDataAndType(uri, "application/vnd.android.package-archive")
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(it)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Installation impossible : " + (e.message ?: ""), Toast.LENGTH_LONG).show()
+        }
     }
 
     // ---------------------------------------------------------------- Navigation
@@ -1039,7 +1199,9 @@ class MainActivity : ComponentActivity() {
 
         addView(titreSection(ctx, "À propos"))
         val c6 = carte(ctx)
-        c6.addView(texte(ctx, "Coach Montre Pro by C. Guilhem — version $VERSION", 14f, Couleurs.TEXTE, gras = true))
+        c6.addView(texte(ctx, "Coach Montre Pro by C. Guilhem — version $VERSION (n° ${versionInstallee()})", 14f, Couleurs.TEXTE, gras = true))
+        c6.addView(bouton(ctx, "Rechercher une mise à jour") { rechercherMiseAJour(manuelle = true) })
+        c6.addView(texte(ctx, "La recherche se fait aussi automatiquement à chaque ouverture (3 essais ; sans connexion, elle est passée).", 12f, Couleurs.SOUS))
         HISTORIQUE_VERSIONS.forEach { c6.addView(texte(ctx, it, 12f, Couleurs.SOUS)) }
         addView(c6)
     }
