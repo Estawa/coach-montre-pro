@@ -1,0 +1,933 @@
+package fr.guilhem.coachmontre
+
+import android.content.Intent
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.core.content.FileProvider
+import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.PermissionController
+import androidx.health.connect.client.records.ExerciseSessionRecord
+import androidx.health.connect.client.records.HeartRateRecord
+import androidx.health.connect.client.permission.HealthPermission
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.time.LocalDate
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/**
+ * Coach Montre Pro by C. Guilhem
+ * Suivi d'entraînement perso à partir des données de la montre Amazfit (Zepp → Health Connect).
+ */
+class MainActivity : ComponentActivity() {
+
+    companion object {
+        const val VERSION = "1.0"
+        val HISTORIQUE_VERSIONS = listOf(
+            "1.0 — 15/12/2026 : première version. Lecture Health Connect, Accueil (forme du jour, charge), Course, Muscu, Récup, Réglages, Diagnostic, notice."
+        )
+    }
+
+    lateinit var sante: Sante
+    lateinit var reglages: Reglages
+    lateinit var cache: Cache
+
+    private lateinit var contenu: FrameLayout
+    private lateinit var titre: TextView
+    private lateinit var barreOnglets: LinearLayout
+    private val onglets = listOf("Accueil", "Course", "Muscu", "Récup", "Réglages")
+    private var onglet = 0
+    private val pile = ArrayList<Pair<String, () -> View>>()
+
+    var donnees: Donnees? = null
+    private var etatHc = HealthConnectClient.SDK_AVAILABLE
+    private var autorise = false
+    private var verifie = false
+    private var chargement = false
+    private var erreur: String? = null
+    private var msgAvancement = ""
+    private var etape = 0
+    private var total = 0
+    private var vueAvancement: TextView? = null
+    private var barreAvancement: ProgressBar? = null
+
+    private val demandeAutorisations =
+        registerForActivityResult(PermissionController.createRequestPermissionResultContract()) { _ ->
+            verifierEtCharger(forcer = true)
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = Couleurs.FOND
+        window.navigationBarColor = Couleurs.CARTE
+        sante = Sante(this)
+        reglages = Reglages(this)
+        cache = Cache(this)
+
+        val racine = LinearLayout(this)
+        racine.orientation = LinearLayout.VERTICAL
+        racine.setBackgroundColor(Couleurs.FOND)
+
+        // En-tête
+        val entete = LinearLayout(this)
+        entete.orientation = LinearLayout.HORIZONTAL
+        entete.gravity = Gravity.CENTER_VERTICAL
+        entete.setPadding(dp(16), dp(14), dp(8), dp(6))
+        titre = texte(this, "Coach Montre Pro", 22f, Couleurs.TEXTE, gras = true)
+        titre.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        entete.addView(titre)
+        val actualiser = texte(this, "⟳", 26f, Couleurs.ACCENT, gras = true)
+        actualiser.setPadding(dp(14), 0, dp(10), 0)
+        actualiser.setOnClickListener { charger() }
+        entete.addView(actualiser)
+        racine.addView(entete)
+
+        contenu = FrameLayout(this)
+        contenu.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        racine.addView(contenu)
+
+        barreOnglets = LinearLayout(this)
+        barreOnglets.orientation = LinearLayout.HORIZONTAL
+        barreOnglets.setBackgroundColor(Couleurs.CARTE)
+        barreOnglets.setPadding(0, dp(4), 0, dp(4))
+        racine.addView(barreOnglets)
+        construireOnglets()
+
+        setContentView(racine)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    pile.isNotEmpty() -> { pile.removeAt(pile.size - 1); dessiner() }
+                    onglet != 0 -> { onglet = 0; construireOnglets(); dessiner() }
+                    else -> finish()
+                }
+            }
+        })
+
+        dessiner()
+        verifierEtCharger(forcer = false)
+    }
+
+    // ---------------------------------------------------------------- Navigation
+
+    private fun construireOnglets() {
+        barreOnglets.removeAllViews()
+        val icones = listOf("⌂", "🏃", "🏋", "☾", "⚙")
+        onglets.forEachIndexed { i, nom ->
+            val b = LinearLayout(this)
+            b.orientation = LinearLayout.VERTICAL
+            b.gravity = Gravity.CENTER
+            b.setPadding(0, dp(4), 0, dp(4))
+            val actif = i == onglet
+            val c = if (actif) Couleurs.ACCENT else Couleurs.SOUS
+            b.addView(texte(this, icones[i], 18f, c, centre = true))
+            b.addView(texte(this, nom, 11f, c, gras = actif, centre = true))
+            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            b.setOnClickListener {
+                pile.clear(); onglet = i; construireOnglets(); dessiner()
+            }
+            barreOnglets.addView(b)
+        }
+    }
+
+    fun ouvrir(nom: String, ecran: () -> View) {
+        pile.add(nom to ecran)
+        dessiner()
+    }
+
+    fun dessiner() {
+        contenu.removeAllViews()
+        vueAvancement = null; barreAvancement = null
+        val v: View = if (pile.isNotEmpty()) {
+            titre.text = pile.last().first
+            pile.last().second()
+        } else {
+            titre.text = if (onglet == 0) "Coach Montre Pro" else onglets[onglet]
+            when (onglet) {
+                0 -> ecranAccueil()
+                1 -> ecranCourse()
+                2 -> ecranMuscu()
+                3 -> ecranRecup()
+                else -> ecranReglages()
+            }
+        }
+        contenu.addView(v)
+    }
+
+    /** Page défilante standard. */
+    private fun page(remplir: LinearLayout.() -> Unit): View {
+        val sv = ScrollView(this)
+        sv.isFillViewport = true
+        val l = LinearLayout(this)
+        l.orientation = LinearLayout.VERTICAL
+        l.setPadding(dp(14), dp(4), dp(14), dp(24))
+        l.remplir()
+        sv.addView(l)
+        return sv
+    }
+
+    private fun LinearLayout.retour() {
+        if (pile.isNotEmpty()) addView(boutonSecondaire(this@MainActivity, "← Retour") { onBackPressedDispatcher.onBackPressed() })
+    }
+
+    // ---------------------------------------------------------------- Chargement
+
+    private fun verifierEtCharger(forcer: Boolean) {
+        lifecycleScope.launch {
+            etatHc = sante.statut()
+            if (etatHc != HealthConnectClient.SDK_AVAILABLE) {
+                verifie = true; autorise = false; dessiner(); return@launch
+            }
+            val acc = sante.accordees()
+            autorise = acc.contains(HealthPermission.getReadPermission(ExerciseSessionRecord::class)) &&
+                    acc.contains(HealthPermission.getReadPermission(HeartRateRecord::class))
+            verifie = true
+            if (autorise && (forcer || donnees == null)) charger() else dessiner()
+        }
+    }
+
+    fun charger() {
+        if (chargement) return
+        if (!autorise) { verifierEtCharger(forcer = false); return }
+        chargement = true; erreur = null
+        msgAvancement = "Préparation…"; etape = 0; total = 0
+        dessiner()
+        lifecycleScope.launch {
+            try {
+                val d = withContext(Dispatchers.IO) {
+                    sante.charger(reglages.periodeJours, cache) { m, e, t ->
+                        runOnUiThread { majAvancement(m, e, t) }
+                    }
+                }
+                donnees = d
+            } catch (e: Exception) {
+                erreur = e.message ?: e.toString()
+            } finally {
+                chargement = false
+                dessiner()
+            }
+        }
+    }
+
+    private fun majAvancement(m: String, e: Int, t: Int) {
+        msgAvancement = m; etape = e; total = t
+        vueAvancement?.text = m
+        barreAvancement?.let { b ->
+            if (t > 0) { b.isIndeterminate = false; b.max = t; b.progress = e } else b.isIndeterminate = true
+        }
+    }
+
+    private fun carteAvancement(): View {
+        val c = carte(this, Couleurs.CARTE2)
+        c.addView(texte(this, "Lecture des données de ta montre", 15f, Couleurs.TEXTE, gras = true))
+        val m = texte(this, msgAvancement, 14f, Couleurs.SOUS)
+        m.setPadding(0, dp(6), 0, dp(6))
+        c.addView(m)
+        val b = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        b.progressTintList = android.content.res.ColorStateList.valueOf(Couleurs.ACCENT)
+        if (total > 0) { b.isIndeterminate = false; b.max = total; b.progress = etape } else b.isIndeterminate = true
+        c.addView(b)
+        vueAvancement = m; barreAvancement = b
+        return c
+    }
+
+    /** Écran affiché si Health Connect manque ou n'est pas autorisé. Renvoie null si tout va bien. */
+    private fun bloquage(): View? {
+        if (!verifie) return page { addView(texte(this@MainActivity, "Vérification de Health Connect…", 15f, Couleurs.SOUS)) }
+        if (etatHc != HealthConnectClient.SDK_AVAILABLE || !autorise) return ecranConnexion()
+        val d = donnees
+        if (d == null) return page {
+            if (chargement) addView(carteAvancement())
+            erreur?.let { addView(carteErreur(it)) }
+            if (!chargement && erreur == null) addView(bouton(this@MainActivity, "Lire mes données") { charger() })
+        }
+        return null
+    }
+
+    private fun carteErreur(e: String): View {
+        val c = carte(this)
+        c.addView(texte(this, "Lecture impossible", 16f, Couleurs.ROUGE, gras = true))
+        c.addView(texte(this, e, 13f, Couleurs.SOUS))
+        c.addView(bouton(this, "Réessayer") { charger() })
+        return c
+    }
+
+    // ---------------------------------------------------------------- Connexion à Health Connect
+
+    private fun ecranConnexion(): View = page {
+        val ctx = this@MainActivity
+        val c = carte(ctx)
+        c.addView(texte(ctx, "Relier ta montre à l'appli", 18f, Couleurs.TEXTE, gras = true))
+        c.addView(texte(ctx, "\nCoach Montre Pro lit les données que l'appli Zepp envoie dans Health Connect (l'espace santé d'Android). Rien n'est envoyé sur Internet : tout reste sur ton téléphone.", 14f, Couleurs.SOUS))
+        addView(c)
+
+        when (etatHc) {
+            HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED -> {
+                val c2 = carte(ctx)
+                c2.addView(texte(ctx, "Health Connect doit être installé ou mis à jour.", 15f, Couleurs.ORANGE, gras = true))
+                c2.addView(bouton(ctx, "Installer / mettre à jour Health Connect") { ouvrirPlayStore() })
+                c2.addView(boutonSecondaire(ctx, "C'est fait, vérifier à nouveau") { verifierEtCharger(true) })
+                addView(c2)
+                return@page
+            }
+            HealthConnectClient.SDK_UNAVAILABLE -> {
+                val c2 = carte(ctx)
+                c2.addView(texte(ctx, "Health Connect n'est pas disponible sur ce téléphone.", 15f, Couleurs.ROUGE, gras = true))
+                c2.addView(texte(ctx, "Il faut Android 9 ou plus récent.", 14f, Couleurs.SOUS))
+                addView(c2)
+                return@page
+            }
+        }
+
+        addView(titreSection(ctx, "Étape 1 — dans l'appli Zepp"))
+        val e1 = carte(ctx)
+        e1.addView(texte(ctx, "Profil → Associer des comptes tiers (ou « Comptes tiers ») → Health Connect → activer et tout autoriser, puis synchroniser la montre.", 14f))
+        addView(e1)
+
+        addView(titreSection(ctx, "Étape 2 — autoriser Coach Montre Pro"))
+        val e2 = carte(ctx)
+        e2.addView(texte(ctx, "Coche toutes les données proposées (séances, fréquence cardiaque, sommeil…). L'appli ne fait que lire, elle n'écrit rien.", 14f))
+        e2.addView(bouton(ctx, "Autoriser la lecture des données") { demandeAutorisations.launch(sante.permissions) })
+        e2.addView(boutonSecondaire(ctx, "Ouvrir les réglages de Health Connect") { ouvrirHealthConnect() })
+        addView(e2)
+    }
+
+    private fun ouvrirPlayStore() {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.apps.healthdata")))
+        } catch (e: Exception) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=com.google.android.apps.healthdata")))
+        }
+    }
+
+    private fun ouvrirHealthConnect() {
+        try {
+            startActivity(Intent(HealthConnectClient.ACTION_HEALTH_CONNECT_SETTINGS))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Impossible d'ouvrir Health Connect", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ---------------------------------------------------------------- Accueil
+
+    private fun ecranAccueil(): View {
+        bloquage()?.let { return it }
+        val d = donnees!!
+        val z = Zones.de(reglages, d)
+        return page {
+            val ctx = this@MainActivity
+            if (chargement) addView(carteAvancement())
+            erreur?.let { addView(carteErreur(it)) }
+
+            // Forme du jour
+            val f = Calculs.forme(d, z)
+            addView(titreSection(ctx, "Forme du jour"))
+            addView(carteForme(f, detaille = true))
+
+            // Charge d'entraînement
+            addView(titreSection(ctx, "Charge d'entraînement"))
+            addView(carteCharge(d, z))
+
+            // Aujourd'hui
+            addView(titreSection(ctx, "Aujourd'hui"))
+            val auj = d.jours.firstOrNull { it.date == LocalDate.now() }
+            val repos = Calculs.parJour(d.repos)[LocalDate.now()]
+            addView(
+                rangee(
+                    ctx,
+                    tuile(ctx, auj?.pas?.toString() ?: "—", "pas"),
+                    tuile(ctx, auj?.kcal?.roundToInt()?.toString() ?: "—", "kcal"),
+                    tuile(ctx, repos?.roundToInt()?.toString() ?: "—", "FC repos", Couleurs.ROUGE)
+                )
+            )
+
+            // Semaine
+            addView(titreSection(ctx, "7 derniers jours"))
+            val lim = LocalDate.now().minusDays(6)
+            val sem = d.seances.filter { !it.jour.isBefore(lim) }
+            val km = sem.filter { it.categorie == Cat.COURSE }.sumOf { it.distanceM } / 1000
+            addView(
+                rangee(
+                    ctx,
+                    tuile(ctx, sem.size.toString(), "séances"),
+                    tuile(ctx, Format.duree(sem.sumOf { it.dureeS }), "d'effort"),
+                    tuile(ctx, Format.nombre(km), "km course", Couleurs.ACCENT)
+                )
+            )
+
+            // Dernières séances
+            addView(titreSection(ctx, "Dernières séances"))
+            if (d.seances.isEmpty()) addView(carteVide())
+            d.seances.take(4).forEach { addView(carteSeance(it, z)) }
+            if (d.seances.size > 4) addView(boutonSecondaire(ctx, "Toutes les séances (${d.seances.size})") {
+                ouvrir("Toutes les séances") { ecranListe(d.seances, z) }
+            })
+
+            addView(texte(ctx, "\nDonnées lues à ${Format.heure(d.lueA)} sur ${reglages.periodeJours} jours. Touche ⟳ après avoir synchronisé ta montre dans Zepp.", 12f, Couleurs.SOUS, centre = true))
+        }
+    }
+
+    private fun carteVide(): View {
+        val c = carte(this)
+        c.addView(texte(this, "Aucune séance trouvée", 15f, Couleurs.TEXTE, gras = true))
+        c.addView(texte(this, "Lance une séance sur ta montre (Course, Musculation…), puis synchronise dans Zepp. Si rien n'apparaît, vérifie dans Zepp que Health Connect est bien relié (Réglages → Diagnostic pour voir ce qui arrive).", 13f, Couleurs.SOUS))
+        return c
+    }
+
+    private fun carteForme(f: Calculs.Forme, detaille: Boolean): View {
+        val c = carte(this)
+        val l = LinearLayout(this)
+        l.orientation = LinearLayout.HORIZONTAL
+        l.gravity = Gravity.CENTER_VERTICAL
+        val p = pastille(this, f.verdict, f.couleur)
+        l.addView(p)
+        val s = texte(this, "  ${f.score}/100", 16f, Couleurs.SOUS, gras = true)
+        l.addView(s)
+        c.addView(l)
+        c.addView(texte(this, f.conseil, 15f, Couleurs.TEXTE).apply { setPadding(0, dp(6), 0, dp(4)) })
+        if (detaille) f.details.forEach { c.addView(texte(this, "• $it", 13f, Couleurs.SOUS)) }
+        return c
+    }
+
+    private fun carteCharge(d: Donnees, z: Zones): View {
+        val c = carte(this)
+        val ch = Calculs.charge(d, z)
+        val (txt, col) = Calculs.interpretationCharge(ch.ratio)
+        c.addView(ligne(this, "Ratio 7 j / habitude", if (ch.ratio > 0) "× " + Format.nombre(ch.ratio, 2) else "—", col))
+        c.addView(pastille(this, txt, col))
+        c.addView(ligne(this, "Charge des 7 derniers jours", ch.aigue.roundToInt().toString()))
+        c.addView(ligne(this, "Moyenne hebdo (4 semaines)", ch.chronique.roundToInt().toString()))
+        val pj = Calculs.chargeParJour(d, z)
+        val jours = (13 downTo 0).map { LocalDate.now().minusDays(it.toLong()) }
+        c.addView(Barres(this, jours.map { pj[it] ?: 0.0 }, jours.map { it.dayOfMonth.toString() }, Couleurs.VIOLET))
+        c.addView(texte(this, "Charge = minutes × zone cardio (1 à 5) de chaque séance. Entre ×0,8 et ×1,3 : progression sûre. Au-delà de ×1,5 : risque de blessure (ischios, tendons…).", 12f, Couleurs.SOUS))
+        return c
+    }
+
+    private fun carteSeance(s: Seance, z: Zones): View {
+        val st = Calculs.stats(s, z)
+        val c = carte(this)
+        val haut = LinearLayout(this)
+        haut.orientation = LinearLayout.HORIZONTAL
+        val icone = when (s.categorie) { Cat.COURSE -> "🏃 "; Cat.MUSCU -> "🏋 "; else -> "• " }
+        val n = texte(this, icone + s.nom, 16f, Couleurs.TEXTE, gras = true)
+        n.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        haut.addView(n)
+        haut.addView(texte(this, Format.jour(s.debut), 13f, Couleurs.SOUS))
+        c.addView(haut)
+        val morceaux = ArrayList<String>()
+        morceaux.add(Format.duree(s.dureeS))
+        if (s.distanceM > 200) morceaux.add(Format.km(s.distanceM))
+        if (s.categorie == Cat.COURSE && s.allureSkm > 0) morceaux.add(Format.allure(s.allureSkm))
+        if (st.fcMoy > 0) morceaux.add("♥ ${st.fcMoy} moy")
+        if (st.trimp > 0) morceaux.add("charge ${st.trimp.roundToInt()}")
+        c.addView(texte(this, morceaux.joinToString("  ·  "), 13f, Couleurs.SOUS))
+        val note = reglages.note(s.id)
+        if (note.isNotBlank()) c.addView(texte(this, "📝 " + note.lines().first(), 13f, Couleurs.ACCENT))
+        c.setOnClickListener { ouvrir(s.nom) { ecranDetail(s) } }
+        return c
+    }
+
+    private fun ecranListe(l: List<Seance>, z: Zones): View = page {
+        retour()
+        l.forEach { addView(carteSeance(it, z)) }
+    }
+
+    // ---------------------------------------------------------------- Course
+
+    private fun lundi(d: LocalDate): LocalDate = d.minusDays(d.dayOfWeek.value - 1L)
+
+    private fun ecranCourse(): View {
+        bloquage()?.let { return it }
+        val d = donnees!!
+        val z = Zones.de(reglages, d)
+        val courses = d.seances.filter { it.categorie == Cat.COURSE }
+        return page {
+            val ctx = this@MainActivity
+            if (chargement) addView(carteAvancement())
+            if (courses.isEmpty()) {
+                val c = carte(ctx)
+                c.addView(texte(ctx, "Pas encore de sortie course", 16f, Couleurs.TEXTE, gras = true))
+                c.addView(texte(ctx, "Lance le mode « Course » (ou Trail / Tapis) sur ta montre, puis synchronise dans Zepp. Tes sorties apparaîtront ici avec distance, allure, cardio et zones.", 14f, Couleurs.SOUS))
+                addView(c)
+                return@page
+            }
+
+            // Cette semaine
+            addView(titreSection(ctx, "Cette semaine"))
+            val lun = lundi(LocalDate.now())
+            val sem = courses.filter { !it.jour.isBefore(lun) }
+            addView(
+                rangee(
+                    ctx,
+                    tuile(ctx, Format.nombre(sem.sumOf { it.distanceM } / 1000), "km", Couleurs.ACCENT),
+                    tuile(ctx, sem.size.toString(), "sorties"),
+                    tuile(ctx, Format.duree(sem.sumOf { it.dureeS }), "de course")
+                )
+            )
+
+            // km par semaine
+            addView(titreSection(ctx, "Kilomètres par semaine"))
+            val c1 = carte(ctx)
+            val semaines = (7 downTo 0).map { lun.minusWeeks(it.toLong()) }
+            val kmSem = semaines.map { s -> courses.filter { lundi(it.jour) == s }.sumOf { it.distanceM } / 1000 }
+            c1.addView(Barres(ctx, kmSem, semaines.map { Format.court(it) }, Couleurs.ACCENT))
+            val moy4 = kmSem.takeLast(5).dropLast(1).average()
+            c1.addView(texte(ctx, "Moyenne des 4 semaines précédentes : ${Format.nombre(moy4)} km. Pour une reprise, augmente d'environ 10 % par semaine au maximum.", 12f, Couleurs.SOUS))
+            addView(c1)
+
+            // Ce que je peux tenir
+            addView(titreSection(ctx, "Tes repères (${reglages.periodeJours} jours)"))
+            val c2 = carte(ctx)
+            courses.maxByOrNull { it.distanceM }?.let { c2.addView(ligne(ctx, "Plus longue distance", Format.km(it.distanceM) + "  (" + Format.jour(it.debut) + ")")) }
+            courses.maxByOrNull { it.dureeS }?.let { c2.addView(ligne(ctx, "Plus longue durée", Format.duree(it.dureeS) + "  (" + Format.jour(it.debut) + ")")) }
+            courses.filter { it.distanceM >= 3000 && it.allureSkm > 0 }.minByOrNull { it.allureSkm }?.let {
+                c2.addView(ligne(ctx, "Meilleure allure (≥ 3 km)", Format.allure(it.allureSkm)))
+            }
+            val avecFc = courses.mapNotNull { s -> val st = Calculs.stats(s, z); if (st.fcMoy > 0) s to st else null }
+            if (avecFc.isNotEmpty()) {
+                val z2 = avecFc.sumOf { it.second.zonesS[1] + it.second.zonesS[2] }
+                val tot = avecFc.sumOf { it.second.zonesS.sum() }.coerceAtLeast(1)
+                c2.addView(ligne(ctx, "Temps en zones 1-2 (facile)", "${z2 * 100 / tot} %", if (z2 * 100 / tot >= 70) Couleurs.VERT else Couleurs.ORANGE))
+                c2.addView(texte(ctx, "Repère : environ 80 % du temps en endurance facile, 20 % en intensité.", 12f, Couleurs.SOUS))
+            }
+            addView(c2)
+
+            // Efficacité
+            val eff = courses.filter { it.distanceM > 1000 }.mapNotNull { s ->
+                val st = Calculs.stats(s, z)
+                if (st.fcMoy > 0) s to (s.distanceM / (s.dureeS / 60.0)) / st.fcMoy * 100 else null
+            }.sortedBy { it.first.debut }
+            if (eff.size >= 2) {
+                addView(titreSection(ctx, "Efficacité cardio"))
+                val c3 = carte(ctx)
+                c3.addView(
+                    Courbe(ctx, eff.map { it.first.debut.toDouble() }, eff.map { it.second }, Couleurs.ACCENT,
+                        etiquetteX = { Format.court(java.time.Instant.ofEpochMilli(it.toLong()).atZone(java.time.ZoneId.systemDefault()).toLocalDate()) })
+                )
+                c3.addView(texte(ctx, "Mètres parcourus par battement de cœur (×100). Si la courbe monte, tu cours plus vite pour le même effort cardiaque : ta forme progresse.", 12f, Couleurs.SOUS))
+                addView(c3)
+            }
+
+            // Zones cumulées
+            if (avecFc.isNotEmpty()) {
+                addView(titreSection(ctx, "Répartition des zones (toutes sorties)"))
+                val cz = carte(ctx)
+                val tz = IntArray(6)
+                avecFc.forEach { (_, st) -> for (i in 0..5) tz[i] += st.zonesS[i] }
+                cz.addView(barreZones(ctx, tz))
+                addView(cz)
+            }
+
+            addView(titreSection(ctx, "Sorties"))
+            courses.forEach { addView(carteSeance(it, z)) }
+        }
+    }
+
+    // ---------------------------------------------------------------- Muscu
+
+    private fun ecranMuscu(): View {
+        bloquage()?.let { return it }
+        val d = donnees!!
+        val z = Zones.de(reglages, d)
+        val muscu = d.seances.filter { it.categorie == Cat.MUSCU }
+        val autres = d.seances.filter { it.categorie == Cat.AUTRE }
+        return page {
+            val ctx = this@MainActivity
+            if (chargement) addView(carteAvancement())
+            if (muscu.isEmpty()) {
+                val c = carte(ctx)
+                c.addView(texte(ctx, "Pas encore de séance de muscu", 16f, Couleurs.TEXTE, gras = true))
+                c.addView(texte(ctx, "Sur la montre, lance « Musculation », « Renforcement », « Poids du corps » ou « HIIT ». Ici tu verras la durée, le cardio et la charge, et tu pourras noter tes exercices, séries et charges dans chaque séance.", 14f, Couleurs.SOUS))
+                addView(c)
+            } else {
+                addView(titreSection(ctx, "Cette semaine"))
+                val lun = lundi(LocalDate.now())
+                val sem = muscu.filter { !it.jour.isBefore(lun) }
+                addView(
+                    rangee(
+                        ctx,
+                        tuile(ctx, sem.size.toString(), "séances", Couleurs.ACCENT),
+                        tuile(ctx, Format.duree(sem.sumOf { it.dureeS }), "de muscu"),
+                        tuile(ctx, sem.sumOf { Calculs.stats(it, z).trimp }.roundToInt().toString(), "charge")
+                    )
+                )
+                addView(titreSection(ctx, "Minutes de muscu par semaine"))
+                val c1 = carte(ctx)
+                val semaines = (7 downTo 0).map { lun.minusWeeks(it.toLong()) }
+                c1.addView(Barres(ctx, semaines.map { s -> muscu.filter { lundi(it.jour) == s }.sumOf { it.dureeS } / 60.0 }, semaines.map { Format.court(it) }, Couleurs.VIOLET))
+                addView(c1)
+
+                addView(titreSection(ctx, "Récupération entre les séries"))
+                val c2 = carte(ctx)
+                val dernieres = muscu.take(6).mapNotNull { s -> val st = Calculs.stats(s, z); if (st.fcMoy > 0) s to st else null }
+                if (dernieres.isEmpty()) c2.addView(texte(ctx, "Pas de cardio enregistré pendant tes séances.", 13f, Couleurs.SOUS))
+                dernieres.forEach { (s, st) -> c2.addView(ligne(ctx, Format.jour(s.debut), "moy ${st.fcMoy} · max ${st.fcMax} bpm")) }
+                c2.addView(texte(ctx, "Une FC moyenne qui baisse à séance égale montre que tu récupères mieux entre les séries.", 12f, Couleurs.SOUS))
+                addView(c2)
+
+                addView(titreSection(ctx, "Séances"))
+                muscu.forEach { addView(carteSeance(it, z)) }
+            }
+            if (autres.isNotEmpty()) {
+                addView(titreSection(ctx, "Autres activités"))
+                autres.take(10).forEach { addView(carteSeance(it, z)) }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- Récupération
+
+    private fun ecranRecup(): View {
+        bloquage()?.let { return it }
+        val d = donnees!!
+        val z = Zones.de(reglages, d)
+        return page {
+            val ctx = this@MainActivity
+            if (chargement) addView(carteAvancement())
+            addView(titreSection(ctx, "Forme du jour"))
+            addView(carteForme(Calculs.forme(d, z), detaille = true))
+
+            // FC de repos
+            addView(titreSection(ctx, "FC de repos (30 jours)"))
+            val c1 = carte(ctx)
+            val rj = Calculs.parJour(d.repos).toSortedMap().filterKeys { it.isAfter(LocalDate.now().minusDays(31)) }
+            if (rj.isEmpty()) c1.addView(texte(ctx, "Pas de FC de repos reçue. Vérifie que la mesure cardio 24 h/24 est activée sur la montre et que Zepp envoie « Fréquence cardiaque au repos » à Health Connect.", 13f, Couleurs.SOUS))
+            else {
+                val ref = Calculs.fcReposReference(d)
+                c1.addView(ligne(ctx, "Dernière valeur", "${rj.values.last().roundToInt()} bpm", Couleurs.ROUGE))
+                c1.addView(ligne(ctx, "Référence (médiane 14 j)", if (ref > 0) "$ref bpm" else "—"))
+                c1.addView(Courbe(ctx, rj.keys.map { it.toEpochDay().toDouble() }, rj.values.toList(), Couleurs.ROUGE,
+                    etiquetteX = { Format.court(LocalDate.ofEpochDay(it.toLong())) }, ligneRef = if (ref > 0) ref.toDouble() else null))
+                c1.addView(texte(ctx, "Une FC de repos qui monte de 5 bpm ou plus au-dessus de ta référence signale souvent fatigue, manque de sommeil ou maladie qui arrive.", 12f, Couleurs.SOUS))
+            }
+            addView(c1)
+
+            // VFC
+            val vj = Calculs.parJour(d.vfc).toSortedMap().filterKeys { it.isAfter(LocalDate.now().minusDays(31)) }
+            addView(titreSection(ctx, "Variabilité cardiaque (VFC)"))
+            val c2 = carte(ctx)
+            if (vj.isEmpty()) c2.addView(texte(ctx, "Pas de VFC reçue de Zepp pour l'instant (selon les versions, Zepp ne l'envoie pas toujours à Health Connect).", 13f, Couleurs.SOUS))
+            else {
+                c2.addView(ligne(ctx, "Dernière valeur", "${vj.values.last().roundToInt()} ms", Couleurs.BLEU))
+                c2.addView(Courbe(ctx, vj.keys.map { it.toEpochDay().toDouble() }, vj.values.toList(), Couleurs.BLEU,
+                    etiquetteX = { Format.court(LocalDate.ofEpochDay(it.toLong())) }))
+                c2.addView(texte(ctx, "Plus la VFC est haute par rapport à ton habitude, mieux tu es récupéré.", 12f, Couleurs.SOUS))
+            }
+            addView(c2)
+
+            // Sommeil
+            addView(titreSection(ctx, "Sommeil"))
+            val c3 = carte(ctx)
+            val derniere = d.nuits.lastOrNull()
+            if (derniere == null) c3.addView(texte(ctx, "Pas de nuit reçue. Porte la montre la nuit et vérifie que Zepp envoie le sommeil à Health Connect.", 13f, Couleurs.SOUS))
+            else {
+                c3.addView(texte(ctx, "Nuit du " + Format.jour(derniere.debut).lowercase() + " : " + Format.heure(derniere.debut) + " → " + Format.heure(derniere.fin), 14f, Couleurs.TEXTE, gras = true))
+                c3.addView(ligne(ctx, "Temps de sommeil", Format.duree(derniere.sommeilS), Couleurs.ACCENT))
+                if (derniere.profondS + derniere.paradoxalS + derniere.legerS > 0) {
+                    val tot = derniere.sommeilS.coerceAtLeast(1)
+                    c3.addView(ligne(ctx, "Profond", Format.duree(derniere.profondS) + "  (" + derniere.profondS * 100 / tot + " %)"))
+                    c3.addView(ligne(ctx, "Paradoxal (REM)", Format.duree(derniere.paradoxalS) + "  (" + derniere.paradoxalS * 100 / tot + " %)"))
+                    c3.addView(ligne(ctx, "Léger", Format.duree(derniere.legerS)))
+                }
+                if (derniere.eveilS > 0) c3.addView(ligne(ctx, "Éveils", Format.duree(derniere.eveilS)))
+                val nuits = d.nuits.takeLast(14)
+                val b = Barres(ctx, nuits.map { it.sommeilS / 3600.0 }, nuits.map { it.jour.dayOfMonth.toString() }, Couleurs.ACCENT)
+                b.couleurs = nuits.map { if (it.sommeilS < 6 * 3600) Couleurs.ORANGE else Couleurs.ACCENT }
+                c3.addView(texte(ctx, "\nHeures de sommeil (14 dernières nuits)", 13f, Couleurs.SOUS))
+                c3.addView(b)
+                val moy7 = d.nuits.takeLast(7).map { it.sommeilS }.average()
+                c3.addView(ligne(ctx, "Moyenne 7 nuits", Format.duree(moy7.roundToInt())))
+            }
+            addView(c3)
+
+            d.vo2.lastOrNull()?.let {
+                addView(titreSection(ctx, "VO2 max"))
+                val c4 = carte(ctx)
+                c4.addView(ligne(ctx, "Dernière estimation", Format.nombre(it.valeur) + " ml/kg/min", Couleurs.ACCENT))
+                c4.addView(ligne(ctx, "VMA approximative", Format.nombre(it.valeur / 3.5) + " km/h"))
+                addView(c4)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- Détail d'une séance
+
+    private fun ecranDetail(s: Seance): View {
+        val d = donnees
+        val z = Zones.de(reglages, d)
+        val st = Calculs.stats(s, z)
+        return page {
+            val ctx = this@MainActivity
+            retour()
+            addView(texte(ctx, Format.jourHeure(s.debut), 15f, Couleurs.SOUS))
+            addView(
+                rangee(
+                    ctx,
+                    tuile(ctx, Format.chrono(s.dureeS), "durée"),
+                    tuile(ctx, if (s.distanceM > 200) Format.nombre(s.distanceM / 1000, 2) else "—", "km", Couleurs.ACCENT),
+                    tuile(ctx, if (s.categorie == Cat.COURSE && s.allureSkm > 0) Format.allure(s.allureSkm).replace("/km", "") else s.kcal.roundToInt().toString(),
+                        if (s.categorie == Cat.COURSE && s.allureSkm > 0) "allure /km" else "kcal")
+                )
+            )
+            addView(
+                rangee(
+                    ctx,
+                    tuile(ctx, if (st.fcMoy > 0) st.fcMoy.toString() else "—", "FC moy", Couleurs.ROUGE),
+                    tuile(ctx, if (st.fcMax > 0) st.fcMax.toString() else "—", "FC max", Couleurs.ROUGE),
+                    tuile(ctx, st.trimp.roundToInt().toString(), "charge", Couleurs.VIOLET)
+                )
+            )
+
+            if (s.fc.size >= 2) {
+                addView(titreSection(ctx, "Cardio pendant la séance"))
+                val c = carte(ctx)
+                c.addView(Courbe(ctx, s.t.map { it / 60.0 }, s.fc.map { it.toDouble() }, Couleurs.ROUGE, zones = z,
+                    etiquetteX = { "${it.roundToInt()} min" }, hauteurDp = 200))
+                addView(c)
+
+                addView(titreSection(ctx, "Temps par zone"))
+                val cz = carte(ctx)
+                cz.addView(barreZones(ctx, st.zonesS))
+                val dominante = (1..5).maxByOrNull { st.zonesS[it] } ?: 0
+                cz.addView(texte(ctx, "\n" + lectureSeance(dominante, s), 13f, Couleurs.TEXTE))
+                addView(cz)
+
+                // Dérive cardiaque (course de plus de 20 min)
+                if (s.categorie == Cat.COURSE && s.dureeS > 1200) {
+                    val milieu = s.dureeS / 2
+                    val a = s.fc.indices.filter { s.t[it] in 300 until milieu }.map { s.fc[it] }
+                    val b = s.fc.indices.filter { s.t[it] >= milieu }.map { s.fc[it] }
+                    if (a.isNotEmpty() && b.isNotEmpty()) {
+                        val derive = (b.average() - a.average()) / a.average()
+                        val cd = carte(ctx)
+                        cd.addView(ligne(ctx, "Dérive cardiaque (2e moitié)", Format.pct(derive), if (derive > 0.05) Couleurs.ORANGE else Couleurs.VERT))
+                        cd.addView(texte(ctx, if (derive > 0.05) "Ton cœur a nettement accéléré en 2e moitié à allure proche : fatigue, chaleur ou hydratation à surveiller. Sur une sortie d'endurance, c'est le signe que la durée était à ta limite du moment."
+                        else "Cardio stable du début à la fin : cette durée est bien tenue, tu peux l'allonger progressivement.", 12f, Couleurs.SOUS))
+                        addView(cd)
+                    }
+                }
+            } else {
+                val c = carte(ctx)
+                c.addView(texte(ctx, "Pas de cardio enregistré pour cette séance.", 13f, Couleurs.SOUS))
+                addView(c)
+            }
+
+            // Notes
+            addView(titreSection(ctx, "Mes notes"))
+            val cn = carte(ctx)
+            val saisie = EditText(ctx)
+            saisie.setText(reglages.note(s.id))
+            saisie.hint = if (s.categorie == Cat.MUSCU) "Ex. : Squat 4×10 à 60 kg, Tractions 4×6…" else "Ressenti, parcours, douleur, météo…"
+            saisie.setHintTextColor(Couleurs.SOUS)
+            saisie.setTextColor(Couleurs.TEXTE)
+            saisie.textSize = 15f
+            saisie.minLines = 3
+            saisie.gravity = Gravity.TOP
+            saisie.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            saisie.background = fond(Couleurs.CARTE2, dpf(10f))
+            saisie.setPadding(dp(10), dp(10), dp(10), dp(10))
+            cn.addView(saisie)
+            cn.addView(bouton(ctx, "Enregistrer la note") {
+                reglages.setNote(s.id, saisie.text.toString().trim())
+                Toast.makeText(ctx, "Note enregistrée", Toast.LENGTH_SHORT).show()
+            })
+            addView(cn)
+
+            addView(texte(ctx, "\nType : ${Types.nom(s.type)} · source : ${s.origine}", 11f, Couleurs.SOUS))
+        }
+    }
+
+    private fun lectureSeance(dominante: Int, s: Seance): String = when (dominante) {
+        1 -> "Séance surtout en zone 1 : récupération active."
+        2 -> if (s.categorie == Cat.COURSE) "Séance surtout en zone 2 : endurance fondamentale, idéale pour construire ton fond (et ménager une blessure)." else "Séance surtout en zone 2 : effort modéré et régulier."
+        3 -> "Séance surtout en zone 3 : tempo. Exigeant sans être maximal ; à ne pas faire tous les jours."
+        4 -> "Séance surtout en zone 4 : seuil. Effort dur, prévois une journée facile ensuite."
+        5 -> "Séance surtout en zone 5 : très intense (VMA). Récupération indispensable derrière."
+        else -> "Cardio surtout sous la zone 1."
+    }
+
+    // ---------------------------------------------------------------- Réglages
+
+    private fun reglageNombre(libelle: String, valeur: () -> Int, min: Int, max: Int, pas: Int, format: (Int) -> String, changer: (Int) -> Unit): View {
+        val c = LinearLayout(this)
+        c.orientation = LinearLayout.HORIZONTAL
+        c.gravity = Gravity.CENTER_VERTICAL
+        c.setPadding(0, dp(4), 0, dp(4))
+        val l = texte(this, libelle, 14f, Couleurs.SOUS)
+        l.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        c.addView(l)
+        val v = texte(this, format(valeur()), 15f, Couleurs.TEXTE, gras = true)
+        v.gravity = Gravity.CENTER
+        fun petit(s: String, delta: Int): TextView {
+            val b = texte(this, s, 20f, Couleurs.ACCENT, gras = true, centre = true)
+            b.background = fond(Couleurs.CARTE2, dpf(10f))
+            b.layoutParams = LinearLayout.LayoutParams(dp(42), dp(38))
+            b.gravity = Gravity.CENTER
+            b.setOnClickListener {
+                val n = (valeur() + delta).coerceIn(min, max)
+                changer(n); v.text = format(n)
+            }
+            return b
+        }
+        c.addView(petit("−", -pas))
+        v.layoutParams = LinearLayout.LayoutParams(dp(96), ViewGroup.LayoutParams.WRAP_CONTENT)
+        c.addView(v)
+        c.addView(petit("+", pas))
+        return c
+    }
+
+    private fun ecranReglages(): View = page {
+        val ctx = this@MainActivity
+        val d = donnees
+
+        addView(titreSection(ctx, "Profil"))
+        val c1 = carte(ctx)
+        c1.addView(reglageNombre("Année de naissance", { reglages.anneeNaissance }, 1930, 2015, 1, { it.toString() }) { reglages.anneeNaissance = it })
+        c1.addView(reglageNombre("FC max (0 = estimée)", { reglages.fcMaxPerso }, 0, 230, 1,
+            { if (it == 0) "auto ${reglages.fcMaxEstimee}" else "$it" }) { reglages.fcMaxPerso = it })
+        val maxObs = d?.seances?.maxOfOrNull { s -> s.fc.maxOrNull() ?: 0 } ?: 0
+        if (maxObs > 0) {
+            c1.addView(texte(ctx, "FC la plus haute vue dans tes séances : $maxObs bpm.", 12f, Couleurs.SOUS))
+            c1.addView(boutonSecondaire(ctx, "Utiliser $maxObs comme FC max") { reglages.fcMaxPerso = maxObs; dessiner() })
+        }
+        c1.addView(reglageNombre("FC repos (0 = auto)", { reglages.fcReposPerso }, 0, 110, 1,
+            { if (it == 0) "auto" else "$it" }) { reglages.fcReposPerso = it })
+        addView(c1)
+
+        addView(titreSection(ctx, "Zones cardio"))
+        val c2 = carte(ctx)
+        val z = Zones.de(reglages, d)
+        c2.addView(ligne(ctx, "Méthode", if (reglages.methodeReserve) "Réserve (Karvonen)" else "% de la FC max"))
+        c2.addView(boutonSecondaire(ctx, "Changer de méthode") { reglages.methodeReserve = !reglages.methodeReserve; dessiner() })
+        c2.addView(ligne(ctx, "FC max / repos utilisées", "${z.fcMax} / ${z.fcRepos} bpm"))
+        for (i in 5 downTo 1) c2.addView(ligne(ctx, z.libelle(i), z.plage(i) + " bpm", Couleurs.ZONES[i]))
+        c2.addView(texte(ctx, "La méthode « réserve » tient compte de ta FC de repos : elle est plus juste pour un sportif entraîné. Si tes zones de la montre (Zepp) sont différentes, saisis ta FC max et ta FC repos comme dans Zepp.", 12f, Couleurs.SOUS))
+        addView(c2)
+
+        addView(titreSection(ctx, "Période analysée"))
+        val c3 = carte(ctx)
+        val l = LinearLayout(ctx); l.orientation = LinearLayout.HORIZONTAL
+        listOf(30, 90, 180, 365).forEachIndexed { i, j ->
+            val actif = reglages.periodeJours == j
+            val b = texte(ctx, "$j j", 14f, if (actif) 0xFF06201C.toInt() else Couleurs.TEXTE, gras = true, centre = true)
+            b.background = fond(if (actif) Couleurs.ACCENT else Couleurs.CARTE2, dpf(10f))
+            b.setPadding(0, dp(10), 0, dp(10))
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            if (i > 0) lp.leftMargin = dp(6)
+            b.layoutParams = lp
+            b.setOnClickListener { reglages.periodeJours = j; charger() }
+            l.addView(b)
+        }
+        c3.addView(l)
+        c3.addView(texte(ctx, "\nPar défaut, Health Connect ne donne que les 30 jours précédant la première autorisation. Pour remonter plus loin, autorise l'historique complet ci-dessous.", 12f, Couleurs.SOUS))
+        addView(c3)
+
+        addView(titreSection(ctx, "Health Connect"))
+        val c4 = carte(ctx)
+        c4.addView(ligne(ctx, "État", when {
+            etatHc != HealthConnectClient.SDK_AVAILABLE -> "non disponible"
+            autorise -> "relié ✓"
+            else -> "non autorisé"
+        }, if (autorise) Couleurs.VERT else Couleurs.ORANGE))
+        c4.addView(bouton(ctx, "Autorisations de lecture") { demandeAutorisations.launch(sante.permissions) })
+        c4.addView(boutonSecondaire(ctx, "Autoriser l'historique complet (+ de 30 jours)") { demandeAutorisations.launch(setOf(sante.permissionHistorique)) })
+        c4.addView(boutonSecondaire(ctx, "Ouvrir Health Connect") { ouvrirHealthConnect() })
+        c4.addView(boutonSecondaire(ctx, "Diagnostic : quelles données arrivent ?") { ouvrir("Diagnostic") { ecranDiagnostic() } })
+        c4.addView(boutonSecondaire(ctx, "Tout relire depuis le début") { cache.vider(); donnees = null; charger() })
+        addView(c4)
+
+        addView(titreSection(ctx, "Aide"))
+        val c5 = carte(ctx)
+        c5.addView(bouton(ctx, "Lire la notice") { ouvrir("Notice") { ecranNotice() } })
+        c5.addView(boutonSecondaire(ctx, "Ouvrir la notice PDF") { ouvrirNoticePdf() })
+        addView(c5)
+
+        addView(titreSection(ctx, "À propos"))
+        val c6 = carte(ctx)
+        c6.addView(texte(ctx, "Coach Montre Pro by C. Guilhem — version $VERSION", 14f, Couleurs.TEXTE, gras = true))
+        HISTORIQUE_VERSIONS.forEach { c6.addView(texte(ctx, it, 12f, Couleurs.SOUS)) }
+        addView(c6)
+    }
+
+    // ---------------------------------------------------------------- Diagnostic
+
+    private fun ecranDiagnostic(): View {
+        val racine = LinearLayout(this)
+        racine.orientation = LinearLayout.VERTICAL
+        val v = page {
+            retour()
+            addView(texte(this@MainActivity, "Nombre d'enregistrements reçus dans Health Connect sur les 30 derniers jours, par type :", 14f, Couleurs.SOUS))
+            addView(racine)
+        }
+        val msg = texte(this, "Démarrage…", 14f, Couleurs.TEXTE)
+        val barre = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        barre.isIndeterminate = true
+        racine.addView(msg); racine.addView(barre)
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) { sante.diagnostic(30) { m -> runOnUiThread { msg.text = m } } }
+            racine.removeAllViews()
+            val c = carte(this@MainActivity)
+            res.forEach { (nom, n) ->
+                c.addView(ligne(this@MainActivity, nom, when {
+                    n < 0 -> "non autorisé"
+                    n == 0 -> "aucune donnée"
+                    else -> "$n"
+                }, when {
+                    n < 0 -> Couleurs.ORANGE
+                    n == 0 -> Couleurs.SOUS
+                    else -> Couleurs.VERT
+                }))
+            }
+            racine.addView(c)
+            racine.addView(texte(this@MainActivity, "« aucune donnée » : Zepp n'envoie pas encore ce type. Dans Zepp → Profil → Comptes tiers → Health Connect, vérifie que tout est coché, puis synchronise la montre.", 12f, Couleurs.SOUS))
+        }
+        return v
+    }
+
+    // ---------------------------------------------------------------- Notice
+
+    private fun ecranNotice(): View = page {
+        val ctx = this@MainActivity
+        retour()
+        Notice.sections.forEach { (t, corps) ->
+            addView(titreSection(ctx, t))
+            val c = carte(ctx)
+            c.addView(texte(ctx, corps, 14f, Couleurs.TEXTE).apply { setLineSpacing(0f, 1.15f) })
+            addView(c)
+        }
+        addView(boutonSecondaire(ctx, "Ouvrir la notice PDF") { ouvrirNoticePdf() })
+    }
+
+    private fun ouvrirNoticePdf() {
+        try {
+            val f = File(cacheDir, "notice-coach-montre-pro.pdf")
+            assets.open("notice-coach-montre-pro.pdf").use { i -> f.outputStream().use { o -> i.copyTo(o) } }
+            val uri = FileProvider.getUriForFile(this, "fr.guilhem.coachmontre.fichiers", f)
+            val it = Intent(Intent.ACTION_VIEW)
+            it.setDataAndType(uri, "application/pdf")
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(it, "Ouvrir la notice"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Aucune appli pour ouvrir un PDF", Toast.LENGTH_LONG).show()
+        }
+    }
+}
