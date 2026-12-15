@@ -87,7 +87,8 @@ class Donnees(
     val nuits: List<Nuit>,
     val jours: List<Jour>,
     val vo2: List<Mesure>,
-    val lueA: Long
+    val lueA: Long,
+    val poidsHc: List<Mesure> = emptyList()
 )
 
 object Types {
@@ -167,6 +168,12 @@ class Reglages(ctx: Context) {
     var methodeReserve: Boolean
         get() = p.getBoolean("reserve", true)
         set(v) = p.edit().putBoolean("reserve", v).apply()
+    var tailleCm: Int
+        get() = p.getInt("taille", 0)
+        set(v) = p.edit().putInt("taille", v).apply()
+    var objectifPoids: Double
+        get() = p.getFloat("objpoids", 0f).toDouble()
+        set(v) = p.edit().putFloat("objpoids", v.toFloat()).apply()
     var periodeJours: Int
         get() = p.getInt("periode", 90)
         set(v) = p.edit().putInt("periode", v).apply()
@@ -369,4 +376,35 @@ class Cache(ctx: Context) {
     }
 
     fun vider() { f.delete() }
+}
+
+
+/** Pesées saisies à la main dans l'appli (gardées sur le téléphone). */
+class Pesees(ctx: Context) {
+    private val p: SharedPreferences = ctx.getSharedPreferences("poids", Context.MODE_PRIVATE)
+
+    fun liste(): List<Mesure> {
+        val l = ArrayList<Mesure>()
+        try {
+            val a = JSONArray(p.getString("liste", "[]"))
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i); l.add(Mesure(o.getLong("t"), o.getDouble("kg")))
+            }
+        } catch (e: Exception) { }
+        return l.sortedBy { it.temps }
+    }
+
+    private fun ecrire(l: List<Mesure>) {
+        val a = JSONArray()
+        l.sortedBy { it.temps }.forEach { m -> val o = JSONObject(); o.put("t", m.temps); o.put("kg", m.valeur); a.put(o) }
+        p.edit().putString("liste", a.toString()).apply()
+    }
+
+    /** Ajoute une pesée ; une seule pesée par jour (la nouvelle remplace celle du même jour). */
+    fun ajouter(temps: Long, kg: Double) {
+        val j = Instant.ofEpochMilli(temps).atZone(ZoneId.systemDefault()).toLocalDate()
+        ecrire(liste().filter { it.jour != j } + Mesure(temps, kg))
+    }
+
+    fun supprimer(temps: Long) = ecrire(liste().filter { it.temps != temps })
 }

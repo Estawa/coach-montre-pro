@@ -5,7 +5,7 @@ Appli Android de suivi d'entraînement perso à partir de la montre **Amazfit Ac
 - **Accueil** : forme du jour (FC de repos, variabilité cardiaque, sommeil, charge), charge d'entraînement (ratio 7 j / 4 semaines), aujourd'hui, 7 derniers jours, dernières séances.
 - **Course** : km par semaine, repères (plus longue distance/durée, meilleure allure), efficacité cardio, zones, sorties.
 - **Muscu** : séances, minutes par semaine, FC pendant les séances, notes (exercices, séries, charges).
-- **Récup** : FC de repos 30 j, VFC, sommeil (stades, 14 nuits), VO2 max.
+- **Récup** : suivi du poids (saisie, évolution, IMC, objectif, courbe), FC de repos 30 j, VFC, sommeil (stades, 14 nuits), VO2 max.
 - **Détail d'une séance** : courbe cardio colorée par zone, temps par zone, dérive cardiaque, notes.
 - **Réglages** : profil, zones (Karvonen ou % FC max), période, Health Connect, diagnostic, notice.
 
@@ -16,4 +16,4 @@ Chaque lecture affiche son avancement (« Séance 7 sur 23 : analyse du cardio�
 
 Prérequis : dans Zepp → Profil → Associer des comptes tiers → Health Connect → tout autoriser.
 
-Version 1.1 — 15/12/2026. Appli montre (Zepp OS) prévue ensuite.
+Version 1.2 — 15/12/2026. Appli montre (Zepp OS) prévue ensuite.

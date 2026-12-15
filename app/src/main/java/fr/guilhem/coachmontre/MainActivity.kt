@@ -1,5 +1,7 @@
 package fr.guilhem.coachmontre
 
+import android.app.AlertDialog
+import android.app.DatePickerDialog
 import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
@@ -31,6 +33,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneId
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -41,8 +45,9 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     companion object {
-        const val VERSION = "1.1"
+        const val VERSION = "1.2"
         val HISTORIQUE_VERSIONS = listOf(
+            "1.2 — 15/12/2026 : suivi du poids (saisie avec date, évolution 7 j / 30 j, IMC, objectif, courbe, historique) ; lecture du poids des balances via Health Connect ; taille et objectif dans Réglages.",
             "1.1 — 15/12/2026 : les onglets du bas et l'en-tête ne passent plus sous les touches de navigation ni sous la barre d'état ; le ratio de charge attend 3 semaines d'historique avant de juger.",
             "1.0 — 15/12/2026 : première version. Lecture Health Connect, Accueil (forme du jour, charge), Course, Muscu, Récup, Réglages, Diagnostic, notice."
         )
@@ -51,6 +56,7 @@ class MainActivity : ComponentActivity() {
     lateinit var sante: Sante
     lateinit var reglages: Reglages
     lateinit var cache: Cache
+    lateinit var pesees: Pesees
 
     private lateinit var contenu: FrameLayout
     private lateinit var titre: TextView
@@ -83,6 +89,7 @@ class MainActivity : ComponentActivity() {
         sante = Sante(this)
         reglages = Reglages(this)
         cache = Cache(this)
+        pesees = Pesees(this)
 
         val racine = LinearLayout(this)
         racine.orientation = LinearLayout.VERTICAL
@@ -618,6 +625,10 @@ class MainActivity : ComponentActivity() {
             addView(titreSection(ctx, "Forme du jour"))
             addView(carteForme(Calculs.forme(d, z), detaille = true))
 
+            // Poids
+            addView(titreSection(ctx, "Poids"))
+            addView(carteResumePoids(d))
+
             // FC de repos
             addView(titreSection(ctx, "FC de repos (30 jours)"))
             val c1 = carte(ctx)
@@ -679,6 +690,155 @@ class MainActivity : ComponentActivity() {
                 addView(c4)
             }
         }
+    }
+
+    // ---------------------------------------------------------------- Poids
+
+    /** Toutes les pesées : saisies dans l'appli + balance / Zepp via Health Connect. */
+    private fun toutesPesees(d: Donnees?): List<Pair<Mesure, Boolean>> =
+        (pesees.liste().map { it to true } + (d?.poidsHc ?: emptyList()).map { it to false }).sortedBy { it.first.temps }
+
+    private fun ecartPoids(l: List<Pair<Mesure, Boolean>>, jours: Int): Double? {
+        val dernier = l.lastOrNull()?.first ?: return null
+        val ref = l.lastOrNull { it.first.temps <= dernier.temps - jours * 86400000L }?.first ?: return null
+        return dernier.valeur - ref.valeur
+    }
+
+    private fun kgSigne(v: Double): String = (if (v > 0) "+" else if (v < 0) "−" else "") + Format.nombre(kotlin.math.abs(v)) + " kg"
+
+    private fun carteResumePoids(d: Donnees?): View {
+        val c = carte(this)
+        val l = toutesPesees(d)
+        val dernier = l.lastOrNull()?.first
+        if (dernier == null) {
+            c.addView(texte(this, "Aucune pesée pour l'instant. Note ton poids pour suivre son évolution.", 14f, Couleurs.SOUS))
+        } else {
+            c.addView(ligne(this, "Dernier poids (" + Format.jour(dernier.temps) + ")", Format.nombre(dernier.valeur) + " kg", Couleurs.ACCENT))
+            ecartPoids(l, 7)?.let { c.addView(ligne(this, "Sur 7 jours", kgSigne(it))) }
+            ecartPoids(l, 30)?.let { c.addView(ligne(this, "Sur 30 jours", kgSigne(it))) }
+        }
+        c.addView(bouton(this, "Noter mon poids / voir le suivi") { ouvrir("Suivi du poids") { ecranPoids() } })
+        return c
+    }
+
+    private fun ecranPoids(): View = page {
+        val ctx = this@MainActivity
+        val d = donnees
+        retour()
+
+        // Saisie
+        addView(titreSection(ctx, "Nouvelle pesée"))
+        val cs = carte(ctx)
+        var date = LocalDate.now()
+        val ligneSaisie = LinearLayout(ctx)
+        ligneSaisie.orientation = LinearLayout.HORIZONTAL
+        ligneSaisie.gravity = Gravity.CENTER_VERTICAL
+        val champ = EditText(ctx)
+        champ.hint = "ex. 74,5"
+        champ.setHintTextColor(Couleurs.SOUS)
+        champ.setTextColor(Couleurs.TEXTE)
+        champ.textSize = 22f
+        champ.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        champ.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789.,")
+        champ.background = fond(Couleurs.CARTE2, dpf(10f))
+        champ.setPadding(dp(12), dp(10), dp(12), dp(10))
+        champ.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        ligneSaisie.addView(champ)
+        ligneSaisie.addView(texte(ctx, "  kg", 18f, Couleurs.SOUS))
+        cs.addView(ligneSaisie)
+        val dateTxt = texte(ctx, "📅 Aujourd'hui (toucher pour changer)", 14f, Couleurs.ACCENT)
+        dateTxt.setPadding(0, dp(10), 0, dp(4))
+        dateTxt.setOnClickListener {
+            DatePickerDialog(ctx, { _, a, m, j ->
+                date = LocalDate.of(a, m + 1, j)
+                dateTxt.text = "📅 " + (if (date == LocalDate.now()) "Aujourd'hui" else Format.dateCourte(date)) + " (toucher pour changer)"
+            }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+        }
+        cs.addView(dateTxt)
+        cs.addView(bouton(ctx, "Enregistrer") {
+            val kg = champ.text.toString().replace(',', '.').trim().toDoubleOrNull()
+            if (kg == null || kg < 30 || kg > 250) {
+                Toast.makeText(ctx, "Indique un poids entre 30 et 250 kg", Toast.LENGTH_SHORT).show()
+            } else {
+                val heure = if (date == LocalDate.now()) LocalTime.now() else LocalTime.of(8, 0)
+                pesees.ajouter(date.atTime(heure).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli(), kg)
+                Toast.makeText(ctx, "Poids enregistré : " + Format.nombre(kg) + " kg", Toast.LENGTH_SHORT).show()
+                dessiner()
+            }
+        })
+        cs.addView(texte(ctx, "Conseil : pèse-toi le matin au réveil, à jeun, toujours dans les mêmes conditions. Une seule pesée par jour est gardée (la dernière).", 12f, Couleurs.SOUS))
+        addView(cs)
+
+        val l = toutesPesees(d)
+        if (l.isEmpty()) return@page
+
+        // Bilan
+        addView(titreSection(ctx, "Évolution"))
+        val cb = carte(ctx)
+        val dernier = l.last().first
+        cb.addView(ligne(ctx, "Dernier poids", Format.nombre(dernier.valeur) + " kg", Couleurs.ACCENT))
+        ecartPoids(l, 7)?.let { cb.addView(ligne(ctx, "Sur 7 jours", kgSigne(it))) }
+        ecartPoids(l, 30)?.let { cb.addView(ligne(ctx, "Sur 30 jours", kgSigne(it))) }
+        if (l.size >= 2) cb.addView(ligne(ctx, "Depuis le " + Format.jour(l.first().first.temps).lowercase(), kgSigne(dernier.valeur - l.first().first.valeur)))
+        cb.addView(ligne(ctx, "Plus bas / plus haut", Format.nombre(l.minOf { it.first.valeur }) + " / " + Format.nombre(l.maxOf { it.first.valeur }) + " kg"))
+        if (l.size >= 7) {
+            val moy7 = l.takeLast(7).map { it.first.valeur }.average()
+            cb.addView(ligne(ctx, "Moyenne des 7 dernières pesées", Format.nombre(moy7) + " kg"))
+        }
+        if (reglages.tailleCm > 0) {
+            val m = reglages.tailleCm / 100.0
+            val imc = dernier.valeur / (m * m)
+            val (txt, col) = when {
+                imc < 18.5 -> "insuffisance pondérale" to Couleurs.ORANGE
+                imc < 25 -> "corpulence normale" to Couleurs.VERT
+                imc < 30 -> "surpoids" to Couleurs.ORANGE
+                else -> "obésité" to Couleurs.ROUGE
+            }
+            cb.addView(ligne(ctx, "IMC", Format.nombre(imc) + " ($txt)", col))
+        }
+        if (reglages.objectifPoids > 0) {
+            val reste = reglages.objectifPoids - dernier.valeur
+            cb.addView(ligne(ctx, "Objectif " + Format.nombre(reglages.objectifPoids) + " kg", if (kotlin.math.abs(reste) < 0.25) "atteint ✓" else "encore " + kgSigne(reste),
+                if (kotlin.math.abs(reste) < 0.25) Couleurs.VERT else Couleurs.TEXTE))
+        }
+        val recents = l.filter { it.first.temps >= System.currentTimeMillis() - 365L * 86400000 }
+        if (recents.size >= 2) {
+            cb.addView(Courbe(ctx, recents.map { it.first.jour.toEpochDay().toDouble() }, recents.map { it.first.valeur }, Couleurs.ACCENT,
+                etiquetteX = { Format.court(LocalDate.ofEpochDay(it.toLong())) }, hauteurDp = 190,
+                ligneRef = if (reglages.objectifPoids > 0) reglages.objectifPoids else null))
+            if (reglages.objectifPoids > 0) cb.addView(texte(ctx, "Pointillés : ton objectif.", 12f, Couleurs.SOUS))
+        }
+        if (reglages.tailleCm == 0) cb.addView(texte(ctx, "Indique ta taille dans Réglages pour voir ton IMC, et un objectif de poids si tu en as un.", 12f, Couleurs.SOUS))
+        addView(cb)
+
+        // Historique
+        addView(titreSection(ctx, "Historique"))
+        val ch = carte(ctx)
+        l.reversed().take(30).forEach { (m, manuel) ->
+            val r = LinearLayout(ctx)
+            r.orientation = LinearLayout.HORIZONTAL
+            r.gravity = Gravity.CENTER_VERTICAL
+            r.setPadding(0, dp(6), 0, dp(6))
+            val a = texte(ctx, Format.jour(m.temps) + (if (manuel) "" else "  · balance"), 14f, Couleurs.SOUS)
+            a.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            r.addView(a)
+            r.addView(texte(ctx, Format.nombre(m.valeur) + " kg", 15f, Couleurs.TEXTE, gras = true))
+            if (manuel) {
+                val x = texte(ctx, "  ✕", 16f, Couleurs.ROUGE, gras = true)
+                x.setPadding(dp(14), 0, dp(4), 0)
+                x.setOnClickListener {
+                    AlertDialog.Builder(ctx)
+                        .setTitle("Supprimer cette pesée ?")
+                        .setMessage(Format.jour(m.temps) + " : " + Format.nombre(m.valeur) + " kg")
+                        .setPositiveButton("Supprimer") { _, _ -> pesees.supprimer(m.temps); dessiner() }
+                        .setNegativeButton("Annuler", null)
+                        .show()
+                }
+                r.addView(x)
+            }
+            ch.addView(r)
+        }
+        addView(ch)
     }
 
     // ---------------------------------------------------------------- Détail d'une séance
@@ -821,6 +981,10 @@ class MainActivity : ComponentActivity() {
             c1.addView(texte(ctx, "FC la plus haute vue dans tes séances : $maxObs bpm.", 12f, Couleurs.SOUS))
             c1.addView(boutonSecondaire(ctx, "Utiliser $maxObs comme FC max") { reglages.fcMaxPerso = maxObs; dessiner() })
         }
+        c1.addView(reglageNombre("Taille (pour l'IMC)", { reglages.tailleCm }, 0, 230, 1,
+            { if (it == 0) "—" else "$it cm" }) { reglages.tailleCm = it })
+        c1.addView(reglageNombre("Objectif de poids", { (reglages.objectifPoids * 2).roundToInt() }, 0, 400, 1,
+            { if (it == 0) "aucun" else Format.nombre(it / 2.0) + " kg" }) { reglages.objectifPoids = it / 2.0 })
         c1.addView(reglageNombre("FC repos (0 = auto)", { reglages.fcReposPerso }, 0, 110, 1,
             { if (it == 0) "auto" else "$it" }) { reglages.fcReposPerso = it })
         addView(c1)

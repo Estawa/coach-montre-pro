@@ -14,6 +14,7 @@ import androidx.health.connect.client.records.SleepSessionRecord
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
 import androidx.health.connect.client.records.Vo2MaxRecord
+import androidx.health.connect.client.records.WeightRecord
 import androidx.health.connect.client.request.AggregateGroupByPeriodRequest
 import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
@@ -40,7 +41,8 @@ class Sante(private val ctx: Context) {
         "Distance" to DistanceRecord::class,
         "Calories totales" to TotalCaloriesBurnedRecord::class,
         "Calories actives" to ActiveCaloriesBurnedRecord::class,
-        "VO2 max" to Vo2MaxRecord::class
+        "VO2 max" to Vo2MaxRecord::class,
+        "Poids" to WeightRecord::class
     )
 
     val permissions: Set<String> = types.map { HealthPermission.getReadPermission(it.second) }.toSet()
@@ -161,8 +163,11 @@ class Sante(private val ctx: Context) {
         avancement("VO2 max…", 0, 0)
         val vo2 = lireSur(Vo2MaxRecord::class, debut, fin).map { Mesure(it.time.toEpochMilli(), it.vo2MillilitersPerMinuteKilogram) }
 
+        avancement("Poids…", 0, 0)
+        val poids = lireSur(WeightRecord::class, fin.minusSeconds(730 * 86400L), fin).map { Mesure(it.time.toEpochMilli(), it.weight.inKilograms) }
+
         avancement("Terminé", 1, 1)
-        return Donnees(seances, repos.sortedBy { it.temps }, vfc.sortedBy { it.temps }, nuits, joursListe, vo2.sortedBy { it.temps }, System.currentTimeMillis())
+        return Donnees(seances, repos.sortedBy { it.temps }, vfc.sortedBy { it.temps }, nuits, joursListe, vo2.sortedBy { it.temps }, System.currentTimeMillis(), poids.sortedBy { it.temps })
     }
 
     /** Lit le cardio et les totaux d'une séance, puis réduit la courbe à un point toutes les 5 s. */
