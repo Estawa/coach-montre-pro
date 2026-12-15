@@ -254,9 +254,9 @@ object Calculs {
         return m
     }
 
-    class Charge(val aigue: Double, val chronique: Double) {
-        /** Ratio charge aiguë / chronique (7 j / moyenne hebdo sur 28 j). */
-        val ratio: Double get() = if (chronique > 0) aigue / chronique else 0.0
+    class Charge(val aigue: Double, val chronique: Double, val historiqueSuffisant: Boolean) {
+        /** Ratio charge aiguë / chronique (7 j / moyenne hebdo sur 28 j). 0 si pas assez d'historique. */
+        val ratio: Double get() = if (chronique > 0 && historiqueSuffisant) aigue / chronique else 0.0
     }
 
     fun charge(d: Donnees, z: Zones): Charge {
@@ -268,7 +268,10 @@ object Calculs {
             if (i < 7) a += v
             c += v
         }
-        return Charge(a, c / 4.0)
+        // Il faut des séances sur au moins 3 semaines pour que la comparaison ait un sens
+        val premiere = d.seances.minOfOrNull { it.jour }
+        val assez = premiere != null && !premiere.isAfter(auj.minusDays(20))
+        return Charge(a, c / 4.0, assez)
     }
 
     class Forme(val score: Int, val verdict: String, val conseil: String, val couleur: Int, val details: List<String>)
@@ -315,7 +318,7 @@ object Calculs {
         } else det.add("Pas de nuit enregistrée cette nuit.")
 
         val ch = charge(d, z)
-        if (ch.chronique > 0) {
+        if (ch.ratio > 0) {
             when {
                 ch.ratio > 1.5 -> { score -= 20; det.add("Charge de la semaine très au-dessus de ton habitude (×${Format.nombre(ch.ratio)}).") }
                 ch.ratio > 1.3 -> { score -= 10; det.add("Charge de la semaine en forte hausse (×${Format.nombre(ch.ratio)}).") }
@@ -333,7 +336,7 @@ object Calculs {
     }
 
     fun interpretationCharge(r: Double): Pair<String, Int> = when {
-        r <= 0.0 -> "Pas assez de séances pour calculer" to Couleurs.SOUS
+        r <= 0.0 -> "Pas encore assez d'historique (3 semaines de séances nécessaires)" to Couleurs.SOUS
         r < 0.8 -> "Charge basse : reprise ou semaine légère" to Couleurs.BLEU
         r <= 1.3 -> "Zone idéale : progression sans excès" to Couleurs.VERT
         r <= 1.5 -> "Attention : hausse rapide de la charge" to Couleurs.ORANGE

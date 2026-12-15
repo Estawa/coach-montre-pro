@@ -18,6 +18,8 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.records.ExerciseSessionRecord
@@ -39,8 +41,9 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     companion object {
-        const val VERSION = "1.0"
+        const val VERSION = "1.1"
         val HISTORIQUE_VERSIONS = listOf(
+            "1.1 — 15/12/2026 : les onglets du bas et l'en-tête ne passent plus sous les touches de navigation ni sous la barre d'état ; le ratio de charge attend 3 semaines d'historique avant de juger.",
             "1.0 — 15/12/2026 : première version. Lecture Health Connect, Accueil (forme du jour, charge), Course, Muscu, Récup, Réglages, Diagnostic, notice."
         )
     }
@@ -111,6 +114,15 @@ class MainActivity : ComponentActivity() {
         construireOnglets()
 
         setContentView(racine)
+
+        // Android 15 affiche l'appli sous les barres système : on réserve leur place
+        // pour que l'en-tête et les onglets ne passent pas sous la barre d'état ni sous les touches de navigation.
+        ViewCompat.setOnApplyWindowInsetsListener(racine) { v, insets ->
+            val b = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val clavier = insets.getInsets(WindowInsetsCompat.Type.ime())
+            v.setPadding(b.left, b.top, b.right, maxOf(b.bottom, clavier.bottom))
+            insets
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
