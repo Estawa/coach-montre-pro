@@ -5,6 +5,7 @@ import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
 import androidx.health.connect.client.records.DistanceRecord
+import androidx.health.connect.client.records.ExerciseRouteResult
 import androidx.health.connect.client.records.ExerciseSessionRecord
 import androidx.health.connect.client.records.HeartRateRecord
 import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
@@ -45,7 +46,8 @@ class Sante(private val ctx: Context) {
         "Poids" to WeightRecord::class
     )
 
-    val permissions: Set<String> = types.map { HealthPermission.getReadPermission(it.second) }.toSet()
+    val permissionParcours: String = "android.permission.health.READ_EXERCISE_ROUTES"
+    val permissions: Set<String> = types.map { HealthPermission.getReadPermission(it.second) }.toSet() + permissionParcours
     val permissionHistorique: String = "android.permission.health.READ_HEALTH_DATA_HISTORY"
 
     suspend fun accordees(): Set<String> = try {
@@ -90,7 +92,17 @@ class Sante(private val ctx: Context) {
      * Charge toutes les données utiles sur la période.
      * avancement(message, étape, total) est appelé à chaque étape pour afficher où on en est.
      */
-    suspend fun charger(jours: Int, cache: Cache, avancement: (String, Int, Int) -> Unit): Donnees {
+    /** Parcours GPS d'une séance. second = true si Health Connect demande un accord pour cette séance. */
+    suspend fun parcours(id: String): Pair<Trace?, Boolean> = try {
+        val r = client.readRecord(ExerciseSessionRecord::class, id).record.exerciseRouteResult
+        when (r) {
+            is ExerciseRouteResult.Data -> Traces.depuisRoute(r.exerciseRoute) to false
+            is ExerciseRouteResult.ConsentRequired -> null to true
+            else -> null to false
+        }
+    } catch (e: Exception) { null to false }
+
+    suspend fun charger(jours: Int, cache: Cache, traces: StockTraces, avancement: (String, Int, Int) -> Unit): Donnees {
         val fin = Instant.now()
         val debut = fin.minusSeconds(jours * 86400L)
         val ancien = cache.lire()
@@ -113,6 +125,16 @@ class Sante(private val ctx: Context) {
             }
         }
         cache.ecrire(seances)
+
+        // Parcours GPS des sorties course (seulement ceux pas encore gardés)
+        val aLire = seances.filter { it.categorie == Cat.COURSE && !traces.existe(it.id) }
+        val aConsentir = HashSet<String>()
+        aLire.forEachIndexed { i, s ->
+            avancement("Parcours ${i + 1} sur ${aLire.size} : lecture du GPS…", i + 1, aLire.size)
+            val (t, consentement) = parcours(s.id)
+            if (t != null) traces.ecrire(s.id, t)
+            if (consentement) aConsentir.add(s.id)
+        }
 
         avancement("FC de repos…", 0, 0)
         val repos = lireSur(RestingHeartRateRecord::class, debut, fin).map { Mesure(it.time.toEpochMilli(), it.beatsPerMinute.toDouble()) }
@@ -167,7 +189,7 @@ class Sante(private val ctx: Context) {
         val poids = lireSur(WeightRecord::class, fin.minusSeconds(730 * 86400L), fin).map { Mesure(it.time.toEpochMilli(), it.weight.inKilograms) }
 
         avancement("Terminé", 1, 1)
-        return Donnees(seances, repos.sortedBy { it.temps }, vfc.sortedBy { it.temps }, nuits, joursListe, vo2.sortedBy { it.temps }, System.currentTimeMillis(), poids.sortedBy { it.temps })
+        return Donnees(seances, repos.sortedBy { it.temps }, vfc.sortedBy { it.temps }, nuits, joursListe, vo2.sortedBy { it.temps }, System.currentTimeMillis(), poids.sortedBy { it.temps }, aConsentir)
     }
 
     /** Lit le cardio et les totaux d'une séance, puis réduit la courbe à un point toutes les 5 s. */

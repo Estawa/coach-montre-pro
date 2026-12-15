@@ -1,1 +1,1 @@
-Recherche automatique de mise à jour à chaque ouverture (3 essais, passée sans connexion), téléchargement avec avancement et installation ; bouton « Rechercher une mise à jour » dans Réglages.
+Carte de mes sorties : tous tes parcours sur une carte (touche un parcours pour ses infos, plein écran). Carte du parcours dans chaque sortie avec départ, arrivée et dénivelé. Import d'un fichier GPX si Zepp n'envoie pas le parcours.

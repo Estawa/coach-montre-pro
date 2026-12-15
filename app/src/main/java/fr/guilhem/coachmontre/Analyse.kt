@@ -88,7 +88,8 @@ class Donnees(
     val jours: List<Jour>,
     val vo2: List<Mesure>,
     val lueA: Long,
-    val poidsHc: List<Mesure> = emptyList()
+    val poidsHc: List<Mesure> = emptyList(),
+    val parcoursAAutoriser: Set<String> = emptySet()
 )
 
 object Types {

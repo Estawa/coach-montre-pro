@@ -21,6 +21,13 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.health.connect.client.contracts.ExerciseRouteRequestContract
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polyline
+import android.graphics.drawable.GradientDrawable
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -48,8 +55,9 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     companion object {
-        const val VERSION = "1.3"
+        const val VERSION = "1.4"
         val HISTORIQUE_VERSIONS = listOf(
+            "1.4 — 15/12/2026 : carte de mes sorties (tous les parcours, touche un parcours pour ses infos, plein écran) ; carte du parcours dans chaque sortie avec départ/arrivée et dénivelé ; import GPX ; lecture des parcours GPS via Health Connect.",
             "1.3 — 15/12/2026 : recherche automatique de mise à jour à chaque ouverture (3 essais, passée sans connexion), téléchargement avec avancement et installation ; bouton « Rechercher une mise à jour » dans Réglages.",
             "1.2 — 15/12/2026 : suivi du poids (saisie avec date, évolution 7 j / 30 j, IMC, objectif, courbe, historique) ; lecture du poids des balances via Health Connect ; taille et objectif dans Réglages.",
             "1.1 — 15/12/2026 : les onglets du bas et l'en-tête ne passent plus sous les touches de navigation ni sous la barre d'état ; le ratio de charge attend 3 semaines d'historique avant de juger.",
@@ -61,6 +69,35 @@ class MainActivity : ComponentActivity() {
     lateinit var reglages: Reglages
     lateinit var cache: Cache
     lateinit var pesees: Pesees
+    lateinit var traces: StockTraces
+    private val cartes = ArrayList<MapView>()
+    private var idParcoursDemande: String? = null
+    private var idGpx: String? = null
+
+    private val demandeParcours = registerForActivityResult(ExerciseRouteRequestContract()) { route ->
+        val id = idParcoursDemande
+        if (id != null && route != null) {
+            val t = Traces.depuisRoute(route)
+            if (t != null) { traces.ecrire(id, t); Toast.makeText(this, "Parcours récupéré", Toast.LENGTH_SHORT).show() }
+            else Toast.makeText(this, "Parcours vide", Toast.LENGTH_SHORT).show()
+        }
+        idParcoursDemande = null
+        dessiner()
+    }
+
+    private val choixGpx = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val id = idGpx
+        idGpx = null
+        if (uri == null || id == null) return@registerForActivityResult
+        try {
+            val t = contentResolver.openInputStream(uri)?.use { Traces.depuisGpx(it) }
+            if (t == null) Toast.makeText(this, "Aucun point GPS trouvé dans ce fichier", Toast.LENGTH_LONG).show()
+            else { traces.ecrire(id, t); Toast.makeText(this, "Parcours importé (${t.taille} points)", Toast.LENGTH_SHORT).show() }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Fichier GPX illisible", Toast.LENGTH_LONG).show()
+        }
+        dessiner()
+    }
 
     private lateinit var contenu: FrameLayout
     private lateinit var titre: TextView
@@ -97,6 +134,7 @@ class MainActivity : ComponentActivity() {
         reglages = Reglages(this)
         cache = Cache(this)
         pesees = Pesees(this)
+        traces = StockTraces(this)
 
         val racine = LinearLayout(this)
         racine.orientation = LinearLayout.VERTICAL
@@ -333,6 +371,8 @@ class MainActivity : ComponentActivity() {
     }
 
     fun dessiner() {
+        cartes.forEach { try { it.onDetach() } catch (e: Exception) { } }
+        cartes.clear()
         contenu.removeAllViews()
         vueAvancement = null; barreAvancement = null
         val v: View = if (pile.isNotEmpty()) {
@@ -392,7 +432,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 val d = withContext(Dispatchers.IO) {
-                    sante.charger(reglages.periodeJours, cache) { m, e, t ->
+                    sante.charger(reglages.periodeJours, cache, traces) { m, e, t ->
                         runOnUiThread { majAvancement(m, e, t) }
                     }
                 }
@@ -664,6 +704,10 @@ class MainActivity : ComponentActivity() {
             )
 
             // km par semaine
+            // Carte des sorties
+            addView(titreSection(ctx, "Carte de mes sorties"))
+            addView(carteToutesSorties(courses, plein = false))
+
             addView(titreSection(ctx, "Kilomètres par semaine"))
             val c1 = carte(ctx)
             val semaines = (7 downTo 0).map { lun.minusWeeks(it.toLong()) }
@@ -1001,6 +1045,129 @@ class MainActivity : ComponentActivity() {
         addView(ch)
     }
 
+    // ---------------------------------------------------------------- Cartes des parcours
+
+    private val palette = intArrayOf(
+        0xFF00C2A8.toInt(), 0xFFFF9800.toInt(), 0xFF2196F3.toInt(), 0xFFE91E63.toInt(),
+        0xFF8BC34A.toInt(), 0xFF9C6ADE.toInt(), 0xFFFFEB3B.toInt(), 0xFF00BCD4.toInt()
+    )
+
+    private fun point(couleur: Int): GradientDrawable {
+        val g = GradientDrawable()
+        g.shape = GradientDrawable.OVAL
+        g.setColor(couleur)
+        g.setStroke(dp(2), 0xFFFFFFFF.toInt())
+        g.setSize(dp(14), dp(14))
+        return g
+    }
+
+    private fun repere(m: MapView, lat: Double, lon: Double, couleur: Int, titre: String) {
+        val mk = Marker(m)
+        mk.position = GeoPoint(lat, lon)
+        mk.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+        mk.icon = point(couleur)
+        mk.title = titre
+        m.overlays.add(mk)
+    }
+
+    /** Carte d'une seule sortie, avec départ (vert) et arrivée (rouge). */
+    private fun carteParcours(s: Seance, d: Donnees?): View {
+        val c = carte(this)
+        val t = traces.lire(s.id)
+        if (t == null) {
+            if (d?.parcoursAAutoriser?.contains(s.id) == true) {
+                c.addView(texte(this, "Health Connect demande ton accord pour montrer le parcours de cette sortie.", 14f, Couleurs.SOUS))
+                c.addView(bouton(this, "Autoriser l'accès au parcours") {
+                    idParcoursDemande = s.id
+                    try { demandeParcours.launch(s.id) } catch (e: Exception) { Toast.makeText(this, "Demande impossible", Toast.LENGTH_SHORT).show() }
+                })
+            } else {
+                c.addView(texte(this, "Pas de parcours GPS reçu pour cette sortie. Vérifie dans Réglages que la lecture des parcours est autorisée, ou importe le fichier GPX de la sortie (export depuis Zepp, Strava…).", 13f, Couleurs.SOUS))
+            }
+            c.addView(boutonSecondaire(this, "Importer un fichier GPX") { idGpx = s.id; choixGpx.launch(arrayOf("*/*")) })
+            return c
+        }
+        val m = Carte.creer(this, dansDefilement = true)
+        m.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320))
+        Carte.ligne(m, t, Couleurs.ACCENT, dpf(5f))
+        repere(m, t.lat[0], t.lon[0], Couleurs.VERT, "Départ")
+        repere(m, t.lat[t.taille - 1], t.lon[t.taille - 1], Couleurs.ROUGE, "Arrivée")
+        Carte.cadrer(m, Carte.points(t))
+        cartes.add(m)
+        c.addView(m)
+        val (plus, moins) = t.denivele()
+        c.addView(
+            rangee(
+                this,
+                tuile(this, Format.nombre(t.distanceM() / 1000, 2), "km (GPS)", Couleurs.ACCENT),
+                tuile(this, if (t.alt != null) "+$plus m" else "—", "dénivelé +", Couleurs.ORANGE),
+                tuile(this, if (t.alt != null) "−$moins m" else "—", "dénivelé −", Couleurs.BLEU)
+            )
+        )
+        c.addView(texte(this, "Point vert : départ · point rouge : arrivée. Pince pour zoomer.", 12f, Couleurs.SOUS))
+        c.addView(boutonSecondaire(this, "Remplacer par un fichier GPX") { idGpx = s.id; choixGpx.launch(arrayOf("*/*")) })
+        return c
+    }
+
+    /** Toutes les sorties sur une même carte ; toucher un parcours affiche ses infos. */
+    private fun carteToutesSorties(courses: List<Seance>, plein: Boolean): View {
+        val avec = courses.mapNotNull { s -> traces.lire(s.id)?.let { s to it } }
+        val c = carte(this)
+        if (avec.isEmpty()) {
+            c.addView(texte(this, "Aucun parcours GPS pour l'instant. Autorise la lecture des parcours, puis touche ⟳ après ta prochaine sortie synchronisée dans Zepp. Tu peux aussi importer un GPX depuis le détail d'une sortie.", 13f, Couleurs.SOUS))
+            c.addView(bouton(this, "Autoriser la lecture des parcours") { demandeAutorisations.launch(setOf(sante.permissionParcours)) })
+            return c
+        }
+        val m = Carte.creer(this, dansDefilement = !plein)
+        val info = texte(this, "Touche un parcours pour voir la sortie.", 14f, Couleurs.TEXTE)
+        var choisie: Seance? = null
+        val voir = bouton(this, "Voir cette sortie") { choisie?.let { s -> ouvrir(s.nom) { ecranDetail(s) } } }
+        voir.visibility = View.GONE
+        val lignes = ArrayList<Pair<Polyline, Int>>()
+        avec.reversed().forEachIndexed { i, (s, t) ->
+            val couleur = palette[i % palette.size]
+            val p = Carte.ligne(m, t, couleur, dpf(4f))
+            lignes.add(p to couleur)
+            p.setOnClickListener { poly, carteVue, _ ->
+                lignes.forEach { (l, col) -> l.outlinePaint.color = col; l.outlinePaint.strokeWidth = dpf(4f) }
+                poly.outlinePaint.color = 0xFFFFFFFF.toInt()
+                poly.outlinePaint.strokeWidth = dpf(7f)
+                carteVue.overlays.remove(poly); carteVue.overlays.add(poly)
+                carteVue.invalidate()
+                choisie = s
+                val km = if (s.distanceM > 200) s.distanceM else t.distanceM()
+                info.text = Format.jourHeure(s.debut) + "\n" + Format.km(km) + " · " + Format.duree(s.dureeS) +
+                        (if (s.allureSkm > 0) " · " + Format.allure(s.allureSkm) else "")
+                voir.visibility = View.VISIBLE
+                true
+            }
+        }
+        Carte.cadrer(m, avec.flatMap { Carte.points(it.second) })
+        cartes.add(m)
+        if (plein) {
+            val cadre = LinearLayout(this)
+            cadre.orientation = LinearLayout.VERTICAL
+            cadre.setPadding(dp(14), 0, dp(14), dp(10))
+            cadre.addView(boutonSecondaire(this, "← Retour") { onBackPressedDispatcher.onBackPressed() })
+            m.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            cadre.addView(m)
+            val bas = carte(this)
+            bas.addView(texte(this, "${avec.size} parcours sur ${courses.size} sorties", 12f, Couleurs.SOUS))
+            bas.addView(info); bas.addView(voir)
+            cadre.addView(bas)
+            return cadre
+        }
+        m.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320))
+        c.addView(m)
+        c.addView(texte(this, "${avec.size} parcours sur ${courses.size} sorties · chaque couleur est une sortie", 12f, Couleurs.SOUS))
+        c.addView(info)
+        c.addView(voir)
+        c.addView(boutonSecondaire(this, "Ouvrir la carte en plein écran") {
+            ouvrir("Carte de mes sorties") { carteToutesSorties(courses, plein = true) }
+        })
+        return c
+    }
+
     // ---------------------------------------------------------------- Détail d'une séance
 
     private fun ecranDetail(s: Seance): View {
@@ -1061,6 +1228,12 @@ class MainActivity : ComponentActivity() {
                 val c = carte(ctx)
                 c.addView(texte(ctx, "Pas de cardio enregistré pour cette séance.", 13f, Couleurs.SOUS))
                 addView(c)
+            }
+
+            // Parcours GPS
+            if (s.categorie == Cat.COURSE || traces.existe(s.id)) {
+                addView(titreSection(ctx, "Parcours"))
+                addView(carteParcours(s, d))
             }
 
             // Notes
