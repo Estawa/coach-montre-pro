@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace 'fr.guilhem.coachmontre'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId 'fr.guilhem.coachmontre'
