@@ -18,4 +18,4 @@ Chaque lecture affiche son avancement (« Séance 7 sur 23 : analyse du cardio�
 
 Prérequis : dans Zepp → Profil → Associer des comptes tiers → Health Connect → tout autoriser.
 
-Version 1.6 — 17/12/2026. Appli montre (Zepp OS) prévue ensuite.
+Version 1.7 — 17/12/2026. Appli montre (Zepp OS) prévue ensuite.

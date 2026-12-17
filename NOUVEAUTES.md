@@ -1,1 +1,1 @@
-Recherche de sorties par durée et distance (ex. 35 à 50 min). Comparaison de deux sorties : diagramme en étoile et tableau des écarts. Évolution de chaque paramètre avec tendance. Défi « battre une sortie » avec reconnaissance automatique du même parcours et classement du parcours.
+Comparaison corrigée : sur le même parcours, un temps plus court est un progrès (vert). Sur des sorties différentes, la durée et la distance sont neutres, car elles dépendent de l'objectif de chaque sortie.

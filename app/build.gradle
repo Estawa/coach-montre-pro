@@ -13,7 +13,7 @@ android {
         targetSdk 35
         // Numéro de build GitHub (sert à la mise à jour automatique)
         versionCode((project.findProperty('numeroBuild') ?: '3').toString().toInteger())
-        versionName '1.6.' + (project.findProperty('numeroBuild') ?: '0')
+        versionName '1.7.' + (project.findProperty('numeroBuild') ?: '0')
     }
 
     signingConfigs {

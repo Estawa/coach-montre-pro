@@ -28,11 +28,11 @@ class Metrique(
 object Comparaison {
 
     val metriques: List<Metrique> = listOf(
-        Metrique("Distance", "Distance", true, { Format.nombre(it, 2) + " km" }) { s, _, t ->
+        Metrique("Distance", "Distance", null, { Format.nombre(it, 2) + " km" }) { s, _, t ->
             val m = if (s.distanceM > 200) s.distanceM else t?.distanceM() ?: 0.0
             if (m > 200) m / 1000 else null
         },
-        Metrique("Durée", "Durée", true, { Format.duree((it * 60).roundToInt()) }) { s, _, _ -> s.dureeS / 60.0 },
+        Metrique("Durée", "Durée", null, { Format.duree((it * 60).roundToInt()) }) { s, _, _ -> s.dureeS / 60.0 },
         Metrique("Allure", "Allure", false, { Format.allure(it.roundToInt()) }) { s, _, _ -> if (s.allureSkm > 0) s.allureSkm.toDouble() else null },
         Metrique("Vitesse", "Vitesse", true, { Format.nombre(it) + " km/h" }) { s, _, _ ->
             if (s.distanceM > 200 && s.dureeS > 0) s.distanceM / s.dureeS * 3.6 else null
@@ -55,6 +55,13 @@ object Comparaison {
     val axesEtoile = listOf("Distance", "Durée", "Vitesse", "Efficacité cardio", "Dénivelé +", "Charge", "Temps en zones faciles")
 
     fun metrique(nom: String): Metrique = metriques.first { it.nom == nom }
+
+    /**
+     * Sens « mieux » selon le contexte. Sur le même parcours, moins de temps = mieux.
+     * Sur des sorties différentes, durée et distance dépendent de l'objectif du jour : neutres.
+     */
+    fun sens(m: Metrique, memeParcours: Boolean): Boolean? =
+        if (memeParcours && m.nom == "Durée") false else m.mieux
 
     /** Régression linéaire : pente par jour et valeur de départ. */
     fun tendance(xs: List<Double>, ys: List<Double>): Pair<Double, Double>? {

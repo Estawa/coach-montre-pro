@@ -55,8 +55,9 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     companion object {
-        const val VERSION = "1.6"
+        const val VERSION = "1.7"
         val HISTORIQUE_VERSIONS = listOf(
+            "1.7 — 17/12/2026 : comparaison corrigée — sur le même parcours, un temps plus court est un progrès (vert) ; sur des sorties différentes, durée et distance sont neutres car elles dépendent de l'objectif de chaque sortie.",
             "1.6 — 17/12/2026 : recherche de sorties par durée et distance ; comparaison de deux sorties (diagramme en étoile + tableau des écarts) ; évolution de chaque paramètre avec tendance ; étoile dernière sortie vs habitudes ; défi « battre une sortie » avec reconnaissance automatique du même parcours et classement du parcours ; lecture de la puissance si disponible.",
             "1.5 — 15/12/2026 : import groupé de fichiers GPX (ou d'une archive .zip, par ex. l'export Strava) rattachés automatiquement à la bonne sortie par date et heure, avec avancement et bilan ; « Autoriser l'accès au parcours » relit le tracé et explique s'il est absent.",
             "1.4 — 15/12/2026 : carte de mes sorties (tous les parcours, touche un parcours pour ses infos, plein écran) ; carte du parcours dans chaque sortie avec départ/arrivée et dénivelé ; import GPX ; lecture des parcours GPS via Health Connect.",
@@ -1610,7 +1611,9 @@ class MainActivity : ComponentActivity() {
             }
             ct.addView(entete)
             var mieux = 0; var moins = 0
+            val meme = memeParcours(a, b)
             Comparaison.metriques.forEach { m ->
+                val sens = Comparaison.sens(m, meme)
                 val va = m.valeur(a, sa, ta); val vb = m.valeur(b, sb, tb)
                 if (va == null && vb == null) return@forEach
                 val r = LinearLayout(ctx); r.orientation = LinearLayout.HORIZONTAL
@@ -1619,8 +1622,8 @@ class MainActivity : ComponentActivity() {
                 if (va != null && vb != null && va != 0.0) {
                     val pct = (vb - va) / va
                     ecart = Format.pct(pct)
-                    if (m.mieux != null && kotlin.math.abs(pct) >= 0.01) {
-                        val bon = if (m.mieux == true) pct > 0 else pct < 0
+                    if (sens != null && kotlin.math.abs(pct) >= 0.01) {
+                        val bon = if (sens) pct > 0 else pct < 0
                         col = if (bon) Couleurs.VERT else Couleurs.ROUGE
                         if (bon) mieux++ else moins++
                     }
@@ -1631,7 +1634,9 @@ class MainActivity : ComponentActivity() {
                 }
                 ct.addView(r)
             }
-            ct.addView(texte(ctx, "\nB fait mieux que A sur $mieux paramètre(s), moins bien sur $moins. Vert = progrès, rouge = recul (FC, charge, dénivelé et calories sont neutres).", 12f, Couleurs.SOUS))
+            ct.addView(texte(ctx, "\nB fait mieux que A sur $mieux paramètre(s), moins bien sur $moins. Vert = progrès, rouge = recul. " +
+                    (if (meme) "Même parcours : un temps plus court est un progrès. Distance, FC, charge, dénivelé et calories restent neutres (blancs)."
+                    else "Sorties différentes : la durée et la distance dépendent de l'objectif de chaque sortie, elles restent neutres (blanches), comme la FC, la charge, le dénivelé et les calories."), 12f, Couleurs.SOUS))
             addView(ct)
 
             if (a.fc.size >= 2 && b.fc.size >= 2) {
@@ -1676,7 +1681,14 @@ class MainActivity : ComponentActivity() {
             zone.addView(Courbe(this, xs, ys, Couleurs.ACCENT, etiquetteX = { Format.court(LocalDate.ofEpochDay(it.toLong())) }, hauteurDp = 190, tendance = tend))
             zone.addView(ligne(this, "Dernière sortie", m.format(ys.last())))
             zone.addView(ligne(this, "Moyenne", m.format(ys.average())))
-            zone.addView(ligne(this, "Meilleure", m.format(if (m.mieux == false) ys.minOrNull()!! else ys.maxOrNull()!!)))
+            when (m.mieux) {
+                true -> zone.addView(ligne(this, "Meilleure", m.format(ys.maxOrNull()!!)))
+                false -> zone.addView(ligne(this, "Meilleure", m.format(ys.minOrNull()!!)))
+                null -> {
+                    zone.addView(ligne(this, "Plus haute", m.format(ys.maxOrNull()!!)))
+                    zone.addView(ligne(this, "Plus basse", m.format(ys.minOrNull()!!)))
+                }
+            }
             if (tend != null) {
                 val debut = tend.second + tend.first * xs.first()
                 val fin = tend.second + tend.first * xs.last()
