@@ -29,7 +29,9 @@ class Seance(
     val pas: Long,
     val t: IntArray,
     val fc: IntArray,
-    val origine: String
+    val origine: String,
+    /** Puissance moyenne en watts ; -1 = pas de donnée, -2 = pas encore lue (anciennes versions). */
+    val puissanceW: Double = -1.0
 ) {
     val dureeS: Int get() = ((fin - debut) / 1000).toInt().coerceAtLeast(0)
     val categorie: Cat get() = Types.categorie(type)
@@ -43,7 +45,7 @@ class Seance(
         val o = JSONObject()
         o.put("id", id); o.put("lm", lastMod); o.put("ty", type); o.put("ti", titre)
         o.put("d", debut); o.put("f", fin); o.put("dist", distanceM); o.put("kc", kcal); o.put("pas", pas)
-        o.put("or", origine)
+        o.put("or", origine); o.put("pw", puissanceW)
         val a = JSONArray(); t.forEach { a.put(it) }; o.put("t", a)
         val b = JSONArray(); fc.forEach { b.put(it) }; o.put("fc", b)
         return o
@@ -56,7 +58,7 @@ class Seance(
                 o.getString("id"), o.getLong("lm"), o.getInt("ty"), o.optString("ti", ""),
                 o.getLong("d"), o.getLong("f"), o.optDouble("dist", 0.0), o.optDouble("kc", 0.0),
                 o.optLong("pas", 0), IntArray(a.length()) { a.getInt(it) }, IntArray(b.length()) { b.getInt(it) },
-                o.optString("or", "")
+                o.optString("or", ""), o.optDouble("pw", -2.0)
             )
         }
     }
@@ -175,6 +177,13 @@ class Reglages(ctx: Context) {
     var objectifPoids: Double
         get() = p.getFloat("objpoids", 0f).toDouble()
         set(v) = p.edit().putFloat("objpoids", v.toFloat()).apply()
+    /** Défi en cours : sortie à battre et date de lancement du défi. */
+    var defiId: String
+        get() = p.getString("defi", "") ?: ""
+        set(v) = p.edit().putString("defi", v).apply()
+    var defiDepuis: Long
+        get() = p.getLong("defidepuis", 0L)
+        set(v) = p.edit().putLong("defidepuis", v).apply()
     var periodeJours: Int
         get() = p.getInt("periode", 90)
         set(v) = p.edit().putInt("periode", v).apply()

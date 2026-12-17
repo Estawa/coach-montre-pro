@@ -1,1 +1,1 @@
-Import groupé de fichiers GPX (ou d'une archive .zip comme l'export Strava) : chaque parcours est rattaché automatiquement à la bonne sortie par date et heure. « Autoriser l'accès au parcours » relit le tracé et explique s'il est absent.
+Recherche de sorties par durée et distance (ex. 35 à 50 min). Comparaison de deux sorties : diagramme en étoile et tableau des écarts. Évolution de chaque paramètre avec tendance. Défi « battre une sortie » avec reconnaissance automatique du même parcours et classement du parcours.

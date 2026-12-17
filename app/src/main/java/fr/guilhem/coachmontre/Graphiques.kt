@@ -53,7 +53,8 @@ class Barres(ctx: Context, val valeurs: List<Double>, val etiquettes: List<Strin
 class Courbe(
     ctx: Context, val xs: List<Double>, val ys: List<Double>, val couleur: Int,
     val zones: Zones? = null, val etiquetteX: (Double) -> String = { "" }, val hauteurDp: Int = 170,
-    val ligneRef: Double? = null
+    val ligneRef: Double? = null,
+    val tendance: Pair<Double, Double>? = null
 ) : View(ctx) {
     private val pLigne = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = ctx.dpf(2.2f); strokeJoin = Paint.Join.ROUND }
     private val pPoint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -98,6 +99,10 @@ class Courbe(
                 }
             }
             pGrille.pathEffect = null; pGrille.color = Couleurs.CARTE2
+        }
+        tendance?.let { (pente, base) ->
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Couleurs.TEXTE; strokeWidth = context.dpf(1.5f); pathEffect = android.graphics.DashPathEffect(floatArrayOf(12f, 8f), 0f) }
+            c.drawLine(px(xmin), py(base + pente * xmin), px(xmax), py(base + pente * xmax), p)
         }
         ligneRef?.let {
             pGrille.color = Couleurs.SOUS

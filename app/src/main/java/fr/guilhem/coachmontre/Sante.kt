@@ -9,6 +9,7 @@ import androidx.health.connect.client.records.ExerciseRouteResult
 import androidx.health.connect.client.records.ExerciseSessionRecord
 import androidx.health.connect.client.records.HeartRateRecord
 import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
+import androidx.health.connect.client.records.PowerRecord
 import androidx.health.connect.client.records.Record
 import androidx.health.connect.client.records.RestingHeartRateRecord
 import androidx.health.connect.client.records.SleepSessionRecord
@@ -43,7 +44,8 @@ class Sante(private val ctx: Context) {
         "Calories totales" to TotalCaloriesBurnedRecord::class,
         "Calories actives" to ActiveCaloriesBurnedRecord::class,
         "VO2 max" to Vo2MaxRecord::class,
-        "Poids" to WeightRecord::class
+        "Poids" to WeightRecord::class,
+        "Puissance" to PowerRecord::class
     )
 
     val permissionParcours: String = "android.permission.health.READ_EXERCISE_ROUTES"
@@ -116,7 +118,7 @@ class Sante(private val ctx: Context) {
             val id = s.metadata.id
             val lm = s.metadata.lastModifiedTime.toEpochMilli()
             val dejaVu = ancien[id]
-            if (dejaVu != null && dejaVu.lastMod == lm) {
+            if (dejaVu != null && dejaVu.lastMod == lm && dejaVu.puissanceW > -2.0) {
                 avancement("Séance ${i + 1} sur ${sessions.size} : déjà analysée", i + 1, sessions.size)
                 seances.add(dejaVu)
             } else {
@@ -223,11 +225,16 @@ class Sante(private val ctx: Context) {
             kcal = r[TotalCaloriesBurnedRecord.ENERGY_TOTAL]?.inKilocalories ?: 0.0
             pas = r[StepsRecord.COUNT_TOTAL] ?: 0L
         } catch (e: Exception) { }
+        var puissance = -1.0
+        try {
+            val r = client.aggregate(AggregateRequest(metrics = setOf(PowerRecord.POWER_AVG), timeRangeFilter = TimeRangeFilter.between(debut, fin)))
+            puissance = r[PowerRecord.POWER_AVG]?.inWatts ?: -1.0
+        } catch (e: Exception) { }
 
         return Seance(
             s.metadata.id, s.metadata.lastModifiedTime.toEpochMilli(), s.exerciseType, s.title ?: "",
             debut.toEpochMilli(), fin.toEpochMilli(), dist, kcal, pas,
-            t.toIntArray(), fc.toIntArray(), s.metadata.dataOrigin.packageName
+            t.toIntArray(), fc.toIntArray(), s.metadata.dataOrigin.packageName, puissance
         )
     }
 }

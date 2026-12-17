@@ -55,8 +55,9 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     companion object {
-        const val VERSION = "1.5"
+        const val VERSION = "1.6"
         val HISTORIQUE_VERSIONS = listOf(
+            "1.6 — 17/12/2026 : recherche de sorties par durée et distance ; comparaison de deux sorties (diagramme en étoile + tableau des écarts) ; évolution de chaque paramètre avec tendance ; étoile dernière sortie vs habitudes ; défi « battre une sortie » avec reconnaissance automatique du même parcours et classement du parcours ; lecture de la puissance si disponible.",
             "1.5 — 15/12/2026 : import groupé de fichiers GPX (ou d'une archive .zip, par ex. l'export Strava) rattachés automatiquement à la bonne sortie par date et heure, avec avancement et bilan ; « Autoriser l'accès au parcours » relit le tracé et explique s'il est absent.",
             "1.4 — 15/12/2026 : carte de mes sorties (tous les parcours, touche un parcours pour ses infos, plein écran) ; carte du parcours dans chaque sortie avec départ/arrivée et dénivelé ; import GPX ; lecture des parcours GPS via Health Connect.",
             "1.3 — 15/12/2026 : recherche automatique de mise à jour à chaque ouverture (3 essais, passée sans connexion), téléchargement avec avancement et installation ; bouton « Rechercher une mise à jour » dans Réglages.",
@@ -719,6 +720,11 @@ class MainActivity : ComponentActivity() {
             )
 
             // km par semaine
+            // Défi en cours + outils
+            carteDefi(courses)?.let { addView(titreSection(ctx, "Défi en cours")); addView(it) }
+            addView(bouton(ctx, "🔍 Rechercher une sortie (durée, distance)") { ouvrir("Rechercher une sortie") { ecranRecherche() } })
+            addView(boutonSecondaire(ctx, "⚖ Comparer deux sorties") { ouvrir("Choisir la 1re sortie") { ecranChoix(null) } })
+
             // Carte des sorties
             addView(titreSection(ctx, "Carte de mes sorties"))
             addView(carteToutesSorties(courses, plein = false))
@@ -748,6 +754,14 @@ class MainActivity : ComponentActivity() {
                 c2.addView(texte(ctx, "Repère : environ 80 % du temps en endurance facile, 20 % en intensité.", 12f, Couleurs.SOUS))
             }
             addView(c2)
+
+            // Évolution paramètre par paramètre
+            if (courses.size >= 2) {
+                addView(titreSection(ctx, "Évolution de mes sorties"))
+                addView(carteEvolution(courses, z))
+                addView(titreSection(ctx, "Dernière sortie vs tes habitudes"))
+                addView(carteEtoileDerniere(courses, z))
+            }
 
             // Efficacité
             val eff = courses.filter { it.distanceM > 1000 }.mapNotNull { s ->
@@ -1334,6 +1348,36 @@ class MainActivity : ComponentActivity() {
                 addView(c)
             }
 
+            // Comparaison, défi, même parcours
+            if (s.categorie == Cat.COURSE) {
+                addView(titreSection(ctx, "Comparer et se défier"))
+                val cc = carte(ctx)
+                val courses = donnees?.seances?.filter { it.categorie == Cat.COURSE } ?: emptyList()
+                val memes = courses.filter { memeParcours(s, it) }.sortedBy { it.dureeS }
+                if (memes.size >= 2) {
+                    val rang = memes.indexOfFirst { it.id == s.id } + 1
+                    cc.addView(ligne(ctx, "Classement sur ce parcours", "$rang${if (rang == 1) "er" else "e"} sur ${memes.size}", if (rang == 1) Couleurs.VERT else Couleurs.TEXTE))
+                    memes.forEachIndexed { i, m ->
+                        val l = ligne(ctx, "${i + 1}. " + Format.jour(m.debut) + (if (m.id == s.id) "  ← celle-ci" else ""), Format.chrono(m.dureeS) + "  " + Format.allure(m.allureSkm),
+                            if (m.id == s.id) Couleurs.ACCENT else Couleurs.TEXTE)
+                        if (m.id != s.id) l.setOnClickListener { ouvrir("Comparaison") { ecranComparer(s, m) } }
+                        cc.addView(l)
+                    }
+                    cc.addView(texte(ctx, "Touche une autre sortie du classement pour la comparer à celle-ci.", 12f, Couleurs.SOUS))
+                } else cc.addView(texte(ctx, "Pas encore d'autre sortie sur ce même parcours.", 13f, Couleurs.SOUS))
+                cc.addView(bouton(ctx, "⚖ Comparer avec une autre sortie") { ouvrir("Choisir la sortie à comparer") { ecranChoix(s) } })
+                val estDefi = reglages.defiId == s.id
+                cc.addView(boutonSecondaire(ctx, if (estDefi) "🏁 Défi en cours sur cette sortie (arrêter)" else "🏁 Me lancer un défi : battre cette sortie") {
+                    if (estDefi) { reglages.defiId = ""; Toast.makeText(ctx, "Défi arrêté", Toast.LENGTH_SHORT).show() }
+                    else {
+                        reglages.defiId = s.id; reglages.defiDepuis = System.currentTimeMillis()
+                        Toast.makeText(ctx, "Défi lancé : battre " + Format.chrono(s.dureeS), Toast.LENGTH_LONG).show()
+                    }
+                    dessiner()
+                })
+                addView(cc)
+            }
+
             // Parcours GPS
             if (s.categorie == Cat.COURSE || traces.existe(s.id)) {
                 addView(titreSection(ctx, "Parcours"))
@@ -1375,6 +1419,309 @@ class MainActivity : ComponentActivity() {
     }
 
     // ---------------------------------------------------------------- Réglages
+
+    // ---------------------------------------------------------------- Recherche, comparaison, défi
+
+    private var rechDureeMin = 35
+    private var rechDureeMax = 50
+    private var rechDistMin = 0
+    private var rechDistMax = 0
+    private var rechTri = 0
+    private var metriqueEvolution = "Vitesse"
+
+    private fun distanceSortie(s: Seance, t: Trace?): Double = if (s.distanceM > 200) s.distanceM else t?.distanceM() ?: 0.0
+
+    /** Deux sorties sur le même parcours : même départ et même arrivée (à 300 m), distance à 10 % près. */
+    private fun memeParcours(a: Seance, b: Seance): Boolean {
+        if (a.id == b.id) return true
+        val ta = traces.lire(a.id); val tb = traces.lire(b.id)
+        val da = distanceSortie(a, ta); val db = distanceSortie(b, tb)
+        if (da <= 0 || db <= 0) return false
+        val ratio = db / da
+        return if (ta != null && tb != null) {
+            ratio in 0.9..1.1 &&
+                    Traces.distance(ta.lat[0], ta.lon[0], tb.lat[0], tb.lon[0]) < 300 &&
+                    Traces.distance(ta.lat[ta.taille - 1], ta.lon[ta.taille - 1], tb.lat[tb.taille - 1], tb.lon[tb.taille - 1]) < 300
+        } else ratio in 0.95..1.05
+    }
+
+    private fun ecartTemps(sec: Int): String = (if (sec < 0) "−" else "+") + Format.chrono(kotlin.math.abs(sec))
+
+    /** Carte du défi : sortie à battre, tentatives depuis le lancement. */
+    private fun carteDefi(courses: List<Seance>): View? {
+        val ref = courses.firstOrNull { it.id == reglages.defiId } ?: return null
+        val c = carte(this)
+        c.addView(texte(this, "🏁 Battre ta sortie du " + Format.jour(ref.debut).lowercase(), 16f, Couleurs.TEXTE, gras = true))
+        c.addView(ligne(this, "Temps à battre", Format.chrono(ref.dureeS), Couleurs.ACCENT))
+        if (ref.distanceM > 200) c.addView(ligne(this, "Distance", Format.km(ref.distanceM)))
+        if (ref.allureSkm > 0) c.addView(ligne(this, "Allure à tenir (au moins)", Format.allure(ref.allureSkm - 1)))
+        val essais = courses.filter { it.debut > reglages.defiDepuis && it.id != ref.id && memeParcours(ref, it) }.sortedBy { it.debut }
+        if (essais.isEmpty()) {
+            c.addView(texte(this, "Pas encore de tentative. Refais ce parcours : la sortie sera reconnue toute seule (même départ, même arrivée, même distance) et comparée ici.", 13f, Couleurs.SOUS))
+        } else {
+            c.addView(texte(this, "\nTentatives", 13f, Couleurs.SOUS, gras = true))
+            essais.forEach { e ->
+                val d = e.dureeS - ref.dureeS
+                val l = ligne(this, (if (d < 0) "✓ " else "✗ ") + Format.jour(e.debut), Format.chrono(e.dureeS) + "  (" + ecartTemps(d) + ")", if (d < 0) Couleurs.VERT else Couleurs.ROUGE)
+                l.setOnClickListener { ouvrir("Comparaison") { ecranComparer(ref, e) } }
+                c.addView(l)
+            }
+            val meilleur = essais.minByOrNull { it.dureeS }!!
+            if (meilleur.dureeS < ref.dureeS) c.addView(pastille(this, "Défi réussi ! " + ecartTemps(meilleur.dureeS - ref.dureeS), Couleurs.VERT))
+            else c.addView(pastille(this, "Encore " + Format.chrono(meilleur.dureeS - ref.dureeS) + " à gagner", Couleurs.ORANGE))
+        }
+        c.addView(boutonSecondaire(this, "Voir la sortie de référence") { ouvrir(ref.nom) { ecranDetail(ref) } })
+        c.addView(boutonSecondaire(this, "Arrêter le défi") { reglages.defiId = ""; dessiner() })
+        return c
+    }
+
+    /** Petite carte cliquable de sortie (pour les listes de choix). */
+    private fun carteChoix(s: Seance, etiquette: String?, action: () -> Unit): View {
+        val c = carte(this)
+        val h = LinearLayout(this); h.orientation = LinearLayout.HORIZONTAL
+        val n = texte(this, Format.jour(s.debut) + " · " + Format.heure(s.debut), 15f, Couleurs.TEXTE, gras = true)
+        n.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        h.addView(n)
+        etiquette?.let { h.addView(texte(this, it, 12f, Couleurs.ACCENT, gras = true)) }
+        c.addView(h)
+        val p = ArrayList<String>()
+        p.add(Format.chrono(s.dureeS))
+        if (s.distanceM > 200) p.add(Format.km(s.distanceM))
+        if (s.allureSkm > 0) p.add(Format.allure(s.allureSkm))
+        c.addView(texte(this, p.joinToString("  ·  "), 13f, Couleurs.SOUS))
+        c.setOnClickListener { action() }
+        return c
+    }
+
+    private fun ecranRecherche(): View {
+        val d = donnees
+        val courses = d?.seances?.filter { it.categorie == Cat.COURSE } ?: emptyList()
+        val resultats = LinearLayout(this); resultats.orientation = LinearLayout.VERTICAL
+        fun maj() {
+            resultats.removeAllViews()
+            var l = courses.filter { s ->
+                val min = s.dureeS / 60.0
+                val km = s.distanceM / 1000
+                min >= rechDureeMin && (rechDureeMax == 0 || min <= rechDureeMax) &&
+                        km >= rechDistMin / 2.0 && (rechDistMax == 0 || km <= rechDistMax / 2.0)
+            }
+            l = when (rechTri) {
+                1 -> l.sortedBy { if (it.allureSkm > 0) it.allureSkm else Int.MAX_VALUE }
+                2 -> l.sortedBy { it.dureeS }
+                else -> l.sortedByDescending { it.debut }
+            }
+            resultats.addView(texte(this, if (l.isEmpty()) "\nAucune sortie ne correspond. Élargis les critères." else "\n${l.size} sortie(s) trouvée(s) :", 14f, Couleurs.TEXTE, gras = true))
+            l.forEach { s ->
+                resultats.addView(carteChoix(s, if (reglages.defiId == s.id) "🏁 défi" else null) { ouvrir(s.nom) { ecranDetail(s) } })
+            }
+            if (l.isNotEmpty()) resultats.addView(texte(this, "Touche une sortie : son détail permet de la comparer ou de te lancer le défi de la battre.", 12f, Couleurs.SOUS))
+        }
+        return page {
+            val ctx = this@MainActivity
+            retour()
+            val c = carte(ctx)
+            c.addView(reglageNombre("Durée minimum", { rechDureeMin }, 0, 600, 5, { "$it min" }) { rechDureeMin = it; maj() })
+            c.addView(reglageNombre("Durée maximum", { rechDureeMax }, 0, 600, 5, { if (it == 0) "sans limite" else "$it min" }) { rechDureeMax = it; maj() })
+            c.addView(reglageNombre("Distance minimum", { rechDistMin }, 0, 200, 1, { Format.nombre(it / 2.0) + " km" }) { rechDistMin = it; maj() })
+            c.addView(reglageNombre("Distance maximum", { rechDistMax }, 0, 200, 1, { if (it == 0) "sans limite" else Format.nombre(it / 2.0) + " km" }) { rechDistMax = it; maj() })
+            val tri = LinearLayout(ctx); tri.orientation = LinearLayout.HORIZONTAL
+            val noms = listOf("Plus récentes", "Plus rapides", "Plus courtes")
+            val boutons = ArrayList<TextView>()
+            noms.forEachIndexed { i, n ->
+                val b = texte(ctx, n, 13f, Couleurs.TEXTE, gras = true, centre = true)
+                b.setPadding(0, dp(9), 0, dp(9))
+                val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); if (i > 0) lp.leftMargin = dp(6)
+                b.layoutParams = lp
+                boutons.add(b)
+                b.setOnClickListener {
+                    rechTri = i
+                    boutons.forEachIndexed { j, bb ->
+                        bb.background = fond(if (j == rechTri) Couleurs.ACCENT else Couleurs.CARTE2, dpf(10f))
+                        bb.setTextColor(if (j == rechTri) 0xFF06201C.toInt() else Couleurs.TEXTE)
+                    }
+                    maj()
+                }
+                b.background = fond(if (i == rechTri) Couleurs.ACCENT else Couleurs.CARTE2, dpf(10f))
+                b.setTextColor(if (i == rechTri) 0xFF06201C.toInt() else Couleurs.TEXTE)
+                tri.addView(b)
+            }
+            c.addView(texte(ctx, "\nTrier par", 13f, Couleurs.SOUS))
+            c.addView(tri)
+            addView(c)
+            addView(resultats)
+            maj()
+        }
+    }
+
+    /** Liste des sorties pour choisir avec quoi comparer (ref = null : choix de la 1re sortie). */
+    private fun ecranChoix(ref: Seance?): View = page {
+        val ctx = this@MainActivity
+        retour()
+        val courses = donnees?.seances?.filter { it.categorie == Cat.COURSE } ?: emptyList()
+        if (ref == null) {
+            addView(texte(ctx, "Choisis la première sortie :", 15f, Couleurs.TEXTE, gras = true))
+            courses.forEach { s -> addView(carteChoix(s, null) { ouvrir("Choisir la 2e sortie") { ecranChoix(s) } }) }
+            return@page
+        }
+        addView(texte(ctx, "Comparer la sortie du " + Format.jour(ref.debut).lowercase() + " avec :", 15f, Couleurs.TEXTE, gras = true))
+        val autres = courses.filter { it.id != ref.id }
+        val memes = autres.filter { memeParcours(ref, it) }
+        if (memes.isNotEmpty()) {
+            addView(titreSection(ctx, "Même parcours"))
+            memes.forEach { s -> addView(carteChoix(s, "même parcours") { ouvrir("Comparaison") { ecranComparer(ref, s) } }) }
+            addView(titreSection(ctx, "Autres sorties"))
+        }
+        autres.filter { it !in memes }.forEach { s -> addView(carteChoix(s, null) { ouvrir("Comparaison") { ecranComparer(ref, s) } }) }
+    }
+
+    /** Comparaison détaillée de deux sorties : étoile + tableau des écarts. */
+    private fun ecranComparer(a0: Seance, b0: Seance): View {
+        // A = la plus ancienne, B = la plus récente
+        val a = if (a0.debut <= b0.debut) a0 else b0
+        val b = if (a0.debut <= b0.debut) b0 else a0
+        val z = Zones.de(reglages, donnees)
+        val sa = Calculs.stats(a, z); val sb = Calculs.stats(b, z)
+        val ta = traces.lire(a.id); val tb = traces.lire(b.id)
+        val courses = donnees?.seances?.filter { it.categorie == Cat.COURSE } ?: listOf(a, b)
+        return page {
+            val ctx = this@MainActivity
+            retour()
+            val c = carte(ctx)
+            c.addView(legende(ctx, "A : " + Format.jourHeure(a.debut) to Couleurs.BLEU, "B : " + Format.jourHeure(b.debut) to Couleurs.ACCENT))
+            val v = valeursEtoile(courses, z, traces, listOf(listOf(a), listOf(b)))
+            c.addView(Etoile(ctx, Comparaison.axesEtoile.map { Comparaison.metrique(it).court }, listOf(v[0] to Couleurs.BLEU, v[1] to Couleurs.ACCENT)))
+            c.addView(texte(ctx, "Chaque branche est comparée à ta meilleure valeur sur la période (bord = ton maximum).", 12f, Couleurs.SOUS))
+            addView(c)
+
+            if (memeParcours(a, b)) {
+                val d = b.dureeS - a.dureeS
+                val cv = carte(ctx)
+                cv.addView(texte(ctx, "Même parcours", 15f, Couleurs.TEXTE, gras = true))
+                cv.addView(pastille(ctx, if (d < 0) "B est plus rapide de " + Format.chrono(-d) else if (d > 0) "B est plus lente de " + Format.chrono(d) else "Même temps", if (d <= 0) Couleurs.VERT else Couleurs.ORANGE))
+                addView(cv)
+            }
+
+            addView(titreSection(ctx, "Paramètre par paramètre"))
+            val ct = carte(ctx)
+            val entete = LinearLayout(ctx); entete.orientation = LinearLayout.HORIZONTAL
+            listOf("" to 1.4f, "A" to 1f, "B" to 1f, "Écart" to 0.9f).forEach { (t, w) ->
+                val tv = texte(ctx, t, 12f, Couleurs.SOUS, gras = true); tv.gravity = if (t.isEmpty()) Gravity.START else Gravity.END
+                tv.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, w); entete.addView(tv)
+            }
+            ct.addView(entete)
+            var mieux = 0; var moins = 0
+            Comparaison.metriques.forEach { m ->
+                val va = m.valeur(a, sa, ta); val vb = m.valeur(b, sb, tb)
+                if (va == null && vb == null) return@forEach
+                val r = LinearLayout(ctx); r.orientation = LinearLayout.HORIZONTAL
+                r.setPadding(0, dp(5), 0, dp(5))
+                var ecart = "—"; var col = Couleurs.SOUS
+                if (va != null && vb != null && va != 0.0) {
+                    val pct = (vb - va) / va
+                    ecart = Format.pct(pct)
+                    if (m.mieux != null && kotlin.math.abs(pct) >= 0.01) {
+                        val bon = if (m.mieux == true) pct > 0 else pct < 0
+                        col = if (bon) Couleurs.VERT else Couleurs.ROUGE
+                        if (bon) mieux++ else moins++
+                    }
+                }
+                listOf(Triple(m.nom, 1.4f, Couleurs.SOUS), Triple(va?.let(m.format) ?: "—", 1f, Couleurs.BLEU), Triple(vb?.let(m.format) ?: "—", 1f, Couleurs.ACCENT), Triple(ecart, 0.9f, col)).forEachIndexed { i, (t, w, cl) ->
+                    val tv = texte(ctx, t, 13f, cl, gras = i > 0); tv.gravity = if (i == 0) Gravity.START else Gravity.END
+                    tv.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, w); r.addView(tv)
+                }
+                ct.addView(r)
+            }
+            ct.addView(texte(ctx, "\nB fait mieux que A sur $mieux paramètre(s), moins bien sur $moins. Vert = progrès, rouge = recul (FC, charge, dénivelé et calories sont neutres).", 12f, Couleurs.SOUS))
+            addView(ct)
+
+            if (a.fc.size >= 2 && b.fc.size >= 2) {
+                addView(titreSection(ctx, "Cardio des deux sorties"))
+                val cc = carte(ctx)
+                cc.addView(texte(ctx, "A", 13f, Couleurs.BLEU, gras = true))
+                cc.addView(Courbe(ctx, a.t.map { it / 60.0 }, a.fc.map { it.toDouble() }, Couleurs.BLEU, zones = z, etiquetteX = { "${it.roundToInt()} min" }, hauteurDp = 150))
+                cc.addView(texte(ctx, "B", 13f, Couleurs.ACCENT, gras = true))
+                cc.addView(Courbe(ctx, b.t.map { it / 60.0 }, b.fc.map { it.toDouble() }, Couleurs.ACCENT, zones = z, etiquetteX = { "${it.roundToInt()} min" }, hauteurDp = 150))
+                addView(cc)
+            }
+            addView(boutonSecondaire(ctx, "Ouvrir A") { ouvrir(a.nom) { ecranDetail(a) } })
+            addView(boutonSecondaire(ctx, "Ouvrir B") { ouvrir(b.nom) { ecranDetail(b) } })
+        }
+    }
+
+    /** Courbe d'un paramètre au fil des sorties, avec la tendance. */
+    private fun carteEvolution(courses: List<Seance>, z: Zones): View {
+        val c = carte(this)
+        val zone = LinearLayout(this); zone.orientation = LinearLayout.VERTICAL
+        val dispo = Comparaison.metriques.filter { it.nom != "Allure" }.filter { m ->
+            courses.count { s -> m.valeur(s, Calculs.stats(s, z), traces.lire(s.id)) != null } >= 2
+        }
+        if (dispo.none { it.nom == metriqueEvolution }) metriqueEvolution = dispo.firstOrNull()?.nom ?: "Durée"
+        val defil = android.widget.HorizontalScrollView(this)
+        defil.isHorizontalScrollBarEnabled = false
+        val puces = LinearLayout(this); puces.orientation = LinearLayout.HORIZONTAL
+        val vuesPuces = ArrayList<Pair<TextView, String>>()
+        fun dessinerCourbe() {
+            vuesPuces.forEach { (v, n) ->
+                val actif = n == metriqueEvolution
+                v.background = fond(if (actif) Couleurs.ACCENT else Couleurs.CARTE2, dpf(16f))
+                v.setTextColor(if (actif) 0xFF06201C.toInt() else Couleurs.TEXTE)
+            }
+            zone.removeAllViews()
+            val m = Comparaison.metrique(metriqueEvolution)
+            val pts = courses.sortedBy { it.debut }.mapNotNull { s -> m.valeur(s, Calculs.stats(s, z), traces.lire(s.id))?.let { s to it } }
+            if (pts.size < 2) { zone.addView(texte(this, "Pas assez de sorties avec ce paramètre.", 13f, Couleurs.SOUS)); return }
+            val xs = pts.map { it.first.jour.toEpochDay().toDouble() }
+            val ys = pts.map { it.second }
+            val tend = Comparaison.tendance(xs, ys)
+            zone.addView(Courbe(this, xs, ys, Couleurs.ACCENT, etiquetteX = { Format.court(LocalDate.ofEpochDay(it.toLong())) }, hauteurDp = 190, tendance = tend))
+            zone.addView(ligne(this, "Dernière sortie", m.format(ys.last())))
+            zone.addView(ligne(this, "Moyenne", m.format(ys.average())))
+            zone.addView(ligne(this, "Meilleure", m.format(if (m.mieux == false) ys.minOrNull()!! else ys.maxOrNull()!!)))
+            if (tend != null) {
+                val debut = tend.second + tend.first * xs.first()
+                val fin = tend.second + tend.first * xs.last()
+                if (debut != 0.0) {
+                    val ev = (fin - debut) / kotlin.math.abs(debut)
+                    val (txt, col) = when {
+                        kotlin.math.abs(ev) < 0.02 -> "Stable sur la période" to Couleurs.SOUS
+                        m.mieux == null -> ("Tendance : " + Format.pct(ev) + " sur la période") to Couleurs.BLEU
+                        (ev > 0) == m.mieux -> ("En progrès : " + Format.pct(ev) + " sur la période ✓") to Couleurs.VERT
+                        else -> ("En recul : " + Format.pct(ev) + " sur la période") to Couleurs.ORANGE
+                    }
+                    zone.addView(pastille(this, txt, col))
+                }
+            }
+            zone.addView(texte(this, "Pointillés blancs : la tendance (droite qui résume l'évolution). ${pts.size} sorties.", 12f, Couleurs.SOUS))
+        }
+        dispo.forEach { m ->
+            val p = texte(this, m.court, 13f, Couleurs.TEXTE, gras = true)
+            p.setPadding(dp(14), dp(7), dp(14), dp(7))
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT); lp.rightMargin = dp(6)
+            p.layoutParams = lp
+            p.setOnClickListener { metriqueEvolution = m.nom; dessinerCourbe() }
+            vuesPuces.add(p to m.nom)
+            puces.addView(p)
+        }
+        defil.addView(puces)
+        c.addView(defil)
+        c.addView(zone)
+        dessinerCourbe()
+        return c
+    }
+
+    /** Étoile : dernière sortie comparée à la moyenne des 5 précédentes. */
+    private fun carteEtoileDerniere(courses: List<Seance>, z: Zones): View {
+        val c = carte(this)
+        val tri = courses.sortedByDescending { it.debut }
+        val derniere = tri.first()
+        val precedentes = tri.drop(1).take(5)
+        val v = valeursEtoile(courses, z, traces, listOf(precedentes, listOf(derniere)))
+        c.addView(legende(this, "Moyenne des ${precedentes.size} sorties précédentes" to Couleurs.BLEU, "Dernière sortie (" + Format.jour(derniere.debut) + ")" to Couleurs.ACCENT))
+        c.addView(Etoile(this, Comparaison.axesEtoile.map { Comparaison.metrique(it).court }, listOf(v[0] to Couleurs.BLEU, v[1] to Couleurs.ACCENT)))
+        c.addView(texte(this, "Plus la forme verte dépasse la bleue, plus ta dernière sortie est au-dessus de tes habitudes sur ce paramètre. Bord = ta meilleure valeur.", 12f, Couleurs.SOUS))
+        c.addView(boutonSecondaire(this, "Comparer en détail avec la précédente") { if (tri.size >= 2) ouvrir("Comparaison") { ecranComparer(tri[1], derniere) } })
+        return c
+    }
 
     private fun reglageNombre(libelle: String, valeur: () -> Int, min: Int, max: Int, pas: Int, format: (Int) -> String, changer: (Int) -> Unit): View {
         val c = LinearLayout(this)
